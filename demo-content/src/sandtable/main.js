@@ -466,6 +466,7 @@ function renderQuoteCard(o) {
     <div class="qf">
       <div class="fi"><label>① 运输方式</label><div class="radios">${lineSel}</div></div>
       ${plan}
+      ${rateBasis(o, f)}
       <div class="fi"><label>② 计费</label>${cw ? `<div class="inl"><input type="number" step="0.5" min="0" data-f="cw" data-id="${o.id}" value="${esc(f.cw)}" placeholder="${cw.label}"><span>${cw.unit}</span></div>` : `<p class="muted sm">${unitHint || ""}</p>`}</div>
       <div class="fi"><label>③ 变动成本（自己算）</label><div class="inl"><input type="number" min="0" data-f="cost" data-id="${o.id}" value="${esc(f.cost)}" placeholder="运费＋杂费"><span>元</span></div></div>
       <div class="fi"><label>④ 报价</label><div class="inl"><input type="number" min="0" data-f="quote" data-id="${o.id}" value="${esc(f.quote)}" placeholder="报给客户的价"><span>元</span></div><small class="margin" id="mg-${o.id}">${marginText(f)}</small></div>
@@ -474,6 +475,67 @@ function renderQuoteCard(o) {
       <div class="actions"><button class="btn" data-act="submitQuote" data-id="${o.id}">${status === "maybe" ? "重新报价" : "报给客户"}</button><button class="btn ghost" data-act="abandon" data-id="${o.id}">放弃这单</button></div>
     </div></div>`;
 }
+// 报价单里的“计费依据”：线路、计费规则、各项费率和公式（只给方法，不给算好的数）
+function rateBasis(o, f) {
+  const L = LANES[o.lane], pol = S.policy;
+  const row = (k, v) => `<tr><th>${k}</th><td>${v}</td></tr>`;
+  const roadNote = pol === "oil" ? "⛽ 本周油价上调：公路各项运费 ×1.06" : pol === "canal" && L.canal ? "🛳️ 平陆运河通航：本线路公路运费 ×0.92" : "";
+  const seaNote = pol === "subsidy" ? "💰 通道补贴：每箱成本 −200 元" : pol === "jam" ? "⚓ 港口拥堵：每箱加滞箱费 400 元，到港顺延 2 天" : "";
+  let rows = "", formula = "", note = "";
+  if (f.line === "FTL") {
+    const hrs = L.ftlH + (L.border ? (pol === "border" ? 6 : L.customsH) : 0);
+    rows += row("线路", `${L.from}—${L.to} <b>${L.km} km</b>，整车时效约 ${hrs} 小时${L.border ? "（含友谊关通关）" : ""}`);
+    rows += row("计费规则", "按车计费（元/车·趟），不论实载多少；车要同时装得下重量和体积");
+    rows += row("车型与趟成本", `<table class="vt">${Object.values(VEHICLES).map((v) => `<tr><td>${v.name}</td><td>${v.t} t／${v.m3} m³</td><td>${v.cold ? `日租 ${v.dayRent}${pol === "fruit" ? "×1.5" : ""} 元/天 ＋ 来回油费 2×(${v.coldBase}＋${v.coldKm}×公里)` : `${v.base}＋${v.km}×公里${v.rent ? ` ＋ 租金 ${v.rent}` : "（自有车，不另收租金）"}`}</td></tr>`).join("")}</table>`);
+    if (L.border) rows += row("跨境报关", `每票 ${BORDER_FEE} 元`);
+    formula = `变动成本 ＝ 趟成本 × 台数${L.border ? " ＋ 报关费" : ""}`;
+    note = roadNote;
+  } else if (f.line === "LTL") {
+    rows += row("线路", `${L.from}—${L.to} <b>${L.km} km</b>，零担时效约 ${L.ltlH} 小时`);
+    rows += row("计费重量", "取 毛重 与 体积重量 之大者；体积重量 ＝ 体积(m³) × 333 kg/m³；按 0.5 t 进位");
+    rows += row("运价", `${LTL_RATE} 元/吨公里；装卸与单证 ${LTL_HANDLING} 元/票`);
+    rows += row("收货限制", "≥3 t 或 ≥12 m³ 的货零担线不收，要走整车");
+    formula = `变动成本 ＝ 计费重量(t) × ${LTL_RATE} × ${L.km} ＋ ${LTL_HANDLING}`;
+    note = roadNote;
+  } else if (f.line === "FCL") {
+    const sea = SEA[L.port];
+    rows += row("航线", `北部湾港—${sea.name}，${sea.every} 天一班，航程 ${sea.transit} 天；截港日 ＝ 开船前一天`);
+    rows += row("计费规则", "按箱型包箱费率，不论箱内装多少；箱子要同时装得下体积和重量");
+    rows += row("包箱费率", Object.entries(sea.fcl).map(([k, v]) => `${k} ${v} 元（${BOXES[k].m3} m³／${BOXES[k].t} t）`).join("；"));
+    rows += row("港杂", `THC、文件、订舱合计 ${PORT_FEE} 元/箱`);
+    formula = "变动成本 ＝ Σ（包箱费率 ＋ 港杂）× 箱数";
+    note = seaNote;
+  } else if (f.line === "LCL") {
+    const sea = SEA[L.port];
+    rows += row("航线", `北部湾港—${sea.name}，${sea.every} 天一班，航程 ${sea.transit} 天；截港日 ＝ 开船前一天`);
+    rows += row("计费重量", "W/M：取 重量吨 与 体积吨 之大者（1 m³ ＝ 1 运费吨），按 0.5 运费吨进位");
+    rows += row("运价", `${sea.lcl} 元/运费吨；CFS 拼箱费 ${CFS_FEE} 元/票`);
+    formula = `变动成本 ＝ 运费吨 × ${sea.lcl} ＋ ${CFS_FEE}`;
+    note = pol === "jam" ? "⚓ 港口拥堵：到港顺延 2 天" : "";
+  } else if (f.line === "AIR") {
+    rows += row("航线", "南宁—曼谷 每天直飞，含地面约 6 小时");
+    rows += row("计费重量", "取 毛重 与 体积重量 之大者；体积重量 ＝ 长×宽×高(cm) ÷ 6000 × 件数；按 0.5 kg 进位");
+    rows += row("运价", `航空运费 ${AIR.rate} 元/kg ＋ 燃油附加 ${AIR.fuel} 元/kg（都按计费重量收）；地面与安检 ${AIR.ground} 元/票`);
+    rows += row("危险品", `锂电池等第 9 类危险品要做鉴定和专用包装：${AIR.dg} 元/票`);
+    formula = `变动成本 ＝ 计费重量 × (${AIR.rate}＋${AIR.fuel}) ＋ ${AIR.ground}（＋ 危品 ${AIR.dg}）`;
+  } else if (f.line === "RAIL") {
+    rows += row("线路", `成都—北部湾港 约 ${L.km} km，班列 ${RAIL.days} 天；要先有请求车批复`);
+    rows += row("计费规则", "按箱、按标重计费，不论实际装多少");
+    rows += row("班列运费", ["20GP", "40GP", "40HQ"].map((k) => `${k} ${RAIL[k]} 元（标重 ${BOXES[k].t} t／${BOXES[k].m3} m³）`).join("；"));
+    rows += row("站杂", `装卸 ${RAIL.handling} 元/箱`);
+    formula = `变动成本 ＝ Σ（班列运费 ＋ ${RAIL.handling}）× 箱数`;
+  } else if (f.line === "MM") {
+    rows += row("计费规则", "各区段分别计费后合并，报一个“一票到底”的总价（单一费率）");
+    rows += row("海铁联运", `铁路段 20GP ${RAIL["20GP"]}／40GP ${RAIL["40GP"]}／40HQ ${RAIL["40HQ"]} ＋ 装卸 ${RAIL.handling}/箱 → 北部湾港中转 ${MM.transfer}/箱 → 海运新加坡 20GP ${SEA.SIN.fcl["20GP"]}／40GP ${SEA.SIN.fcl["40GP"]}／40HQ ${SEA.SIN.fcl["40HQ"]} ＋ 港杂 ${PORT_FEE}/箱`);
+    rows += row("公海联运", `集卡段 20GP ${MM.roadPerBox["20GP"]}／40GP ${MM.roadPerBox["40GP"]}／40HQ ${MM.roadPerBox["40HQ"]}/箱 → 中转 ${MM.transfer}/箱 → 海运同上`);
+    rows += row("全程空运", `计费重量（÷6000 与毛重取大）× ${MM.airRate} 元/kg ＋ 两端地面 ${MM.airGround} 元`);
+    formula = "变动成本 ＝ 各区段费用 ＋ 中转衔接费";
+    note = [roadNote, seaNote].filter(Boolean).join("；");
+  }
+  return `<details class="basis" open><summary>📋 计费依据（规则可以查，数要自己算）</summary><table>${rows}</table>
+    <p class="fx">🧮 ${formula}；<b>报价 ＝ 变动成本 ＋ 你想要的毛利</b></p>${note ? `<p class="pn">${note}</p>` : ""}</details>`;
+}
+
 function marginText(f) {
   const c = +f.cost, p = +f.quote;
   if (!c || !p) return "";
