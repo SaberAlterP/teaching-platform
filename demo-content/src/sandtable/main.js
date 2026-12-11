@@ -8,6 +8,7 @@ import {
   makeRng, hashSeed, planCost, describePlan, chargeableFor, customerReaction, generateOrders,
   scoreGame, sailings, cutoff,
 } from "./engine.js";
+import { createWorld } from "./world3d.js";
 
 const ALL_LINES = ["FTL", "LTL", "FCL", "LCL", "AIR", "RAIL", "MM"];
 const STAGE_LINES = [["FTL", "LTL"], ["FCL", "LCL"], ["AIR", "RAIL"], ["MM"]];
@@ -58,6 +59,7 @@ function newGame(cfg) {
     tot: { rework: 0, lost: 0, late: 0, failed: 0, delivered: 0, onTime: 0, violations: [], dgMiss: 0, served: new Set(), loads: [], docFirst: 0, docTotal: 0, cashBreak: false, cwRight: 0, cwTotal: 0 },
     logs: [],
   };
+  if (world) world.setCompany(S.cfg.company);
   const single = !SCOPES[cfg.scope].lines || SCOPES[cfg.scope].needQual ? false : true;
   if (single) S.quals = { nvocc: true, air: true };
   startRound();
@@ -161,6 +163,13 @@ function startRound() {
   S.opsActive = null;
   startTimer();
   render();
+  if (world) {
+    world.clearTrips();
+    world.spin(false);
+    world.view("home");
+  }
+  const pol = S.newPolicy ? POLICIES[S.policy] : null;
+  splash(`<small>${esc(S.cfg.company)}</small><b>第 ${r} 周</b>${S.suspendedNow ? "<p>⛔ 停业整顿</p>" : pol ? `<p>${pol.icon} 政策与市场卡：${pol.name}</p>` : `<p>${S.orders.length} 位客户来询价</p>`}`);
 }
 
 // ================= 计时 =================
@@ -203,17 +212,82 @@ function toast(msg, kind = "") {
 }
 
 // ================= 渲染 =================
+let lastView = "";
 function render() {
   const app = $("#app");
-  if (!S) { app.innerHTML = renderSetup(); return; }
-  if (S.phase === "end") { app.innerHTML = renderEnd(); return; }
-  let body = "";
-  if (S.phase === "open") body = renderOpen();
-  else if (S.phase === "quote") body = renderQuote();
-  else if (S.phase === "ops") body = renderOps();
-  else if (S.phase === "settle") body = renderSettle();
-  app.innerHTML = renderTop() + `<div class="layout"><main>${body}</main><aside>${renderSide()}</aside></div>`;
-  tick();
+  const view = S ? `${S.round}-${S.phase}` : "setup";
+  const keep = view === lastView ? { dock: $(".dock")?.scrollTop || 0, side: $("aside")?.scrollTop || 0 } : { dock: 0, side: 0 };
+  lastView = view;
+  if (!S) app.innerHTML = `<div class="overlay">${renderSetup()}</div>`;
+  else if (S.phase === "end") app.innerHTML = `<div class="overlay wide">${renderEnd()}</div>`;
+  else {
+    let body = "";
+    if (S.phase === "open") body = renderOpen();
+    else if (S.phase === "quote") body = renderQuote();
+    else if (S.phase === "ops") body = renderOps();
+    else if (S.phase === "settle") body = renderSettle();
+    app.innerHTML = renderTop() + `<div class="dock">${body}</div><aside>${renderSide()}</aside>
+      <button class="btn peek" data-act="togglePanel">${panelHidden ? "📋 打开经营面板" : "🗺️ 收起面板看沙盘"}</button>`;
+    tick();
+  }
+  const d = $(".dock"), a = $("aside");
+  if (d) d.scrollTop = keep.dock;
+  if (a) a.scrollTop = keep.side;
+  document.body.classList.toggle("panel-hidden", !!panelHidden && !!S && S.phase !== "end");
+  if (world) world.setInset(d && !panelHidden && window.innerWidth > 900 ? d.offsetWidth + 10 : 0);
+  syncWorld();
+}
+let panelHidden = false;
+
+// ================= 3D 沙盘同步 =================
+const CLOCK = { open: "周一 08:00", quote: "周一 10:30", ops: "周三 14:00", settle: "周日 18:00" };
+function syncWorld() {
+  if (!world) return;
+  if (!S) { world.setPhase("setup"); world.setOrders([]); return; }
+  if (S.phase === "end") { world.setPhase("settle"); world.setOrders([]); return; }
+  world.setPhase(S.phase);
+  world.setPolicy(S.policy);
+  world.setQuals(S.quals);
+  const left = ownLeft();
+  world.setYardInfo(`🏢 ${esc(S.cfg.company)}<small>4.2 m 车 剩 ${left.V42}/${VEHICLES.V42.trips} 趟 · 9.6 m 车 剩 ${left.V96}/${VEHICLES.V96.trips} 趟</small>`);
+  let pins = [];
+  if (S.phase === "open") {
+    pins = S.orders.map((o) => {
+      const st = orderStatus(o);
+      return { id: o.id, lane: o.lane, from: o.from, to: o.to, emoji: o.emoji, state: !st.ok ? "lock" : S.selected.has(o.id) ? "sel" : "", tag: !st.ok ? "🔒" : S.selected.has(o.id) ? "✔" : "", title: o.speech };
+    });
+  } else if (S.phase === "quote") {
+    pins = S.orders.filter((o) => S.selected.has(o.id)).map((o) => {
+      const st = S.quotes[o.id]?.status;
+      return { id: o.id, lane: o.lane, from: o.from, to: o.to, emoji: o.emoji, state: st === "sign" ? "ok" : st === "lost" || st === "abandon" ? "lock" : "sel", tag: { sign: "签了", lost: "丢单", abandon: "放弃", maybe: "再看看" }[st] || "待报价", title: o.speech };
+    });
+  }
+  world.setOrders(pins);
+}
+function pinClicked(id) {
+  if (!S) return;
+  if (S.phase === "open") {
+    const o = S.orders.find((x) => x.id === id);
+    if (!orderStatus(o).ok) { toast(orderStatus(o).why); return; }
+    pickOrder(id);
+  }
+  if (panelHidden) { panelHidden = false; render(); }
+  const card = document.querySelector(`[data-card="${id}"]`);
+  if (card) { card.scrollIntoView({ behavior: "smooth", block: "center" }); card.classList.add("flash"); setTimeout(() => card.classList.remove("flash"), 900); }
+}
+function pickOrder(id) {
+  if (S.selected.has(id)) S.selected.delete(id);
+  else if (S.selected.size >= S.capacity) toast(`本周最多接 ${S.capacity} 单——接了不划算的单，就占掉了能赚钱的单`, "bad");
+  else S.selected.add(id);
+  render();
+}
+function splash(html) {
+  const el = $("#splash");
+  if (!el) return;
+  el.innerHTML = html;
+  el.className = "show";
+  clearTimeout(splash.t);
+  splash.t = setTimeout(() => (el.className = ""), 2200);
 }
 
 function renderTop() {
@@ -225,14 +299,14 @@ function renderTop() {
   }).join("");
   return `<header class="top">
     <div class="brand"><span class="logo">🚛</span><div><b>${esc(S.cfg.company)}</b><small>${S.cfg.mode === "A" ? "方案A 单人独资" : "方案B 团队分工"} · 局号 ${esc(S.cfg.seed)}</small></div></div>
-    <div class="round">第 <b>${S.round}</b> / ${S.cfg.rounds} 周</div>
+    <div class="round">第 <b>${S.round}</b> / ${S.cfg.rounds} 周<small>${CLOCK[S.phase] || ""}</small></div>
     <div class="phases">${ph}</div>
     <div class="kpis">
       <div class="kpi"><small>现金</small><b class="${S.cash < 0 ? "neg" : ""}">${wan(S.cash)}</b></div>
       <div class="kpi"><small>净资产</small><b>${wan(net)}</b></div>
       ${S.timerEnd ? `<div class="kpi"><small>${S.cfg.timer === "hard" ? "硬计时" : "计时"}</small><b id="timer">--:--</b></div>` : ""}
     </div>
-    <div class="tools"><button class="btn ghost sm" data-act="modal" data-m="card">📇 速查卡</button><button class="btn ghost sm" data-act="modal" data-m="map">🗺️ 地图</button><button class="btn ghost sm" data-act="modal" data-m="rules">📘 规则</button>${S.cfg.teacher ? `<button class="btn ghost sm" data-act="modal" data-m="board">🧑‍🏫 大盘</button>` : ""}</div>
+    <div class="tools"><button class="btn ghost sm" data-act="view" data-v="overview" title="全景">🌏</button><button class="btn ghost sm" data-act="view" data-v="hq" title="回总部">🏢</button><button class="btn ghost sm" data-act="modal" data-m="card">📇 速查卡</button><button class="btn ghost sm" data-act="modal" data-m="map">🗺️ 线路图</button><button class="btn ghost sm" data-act="modal" data-m="rules">📘 规则</button>${S.cfg.teacher ? `<button class="btn ghost sm" data-act="modal" data-m="board">🧑‍🏫 大盘</button>` : ""}</div>
   </header>`;
 }
 
@@ -306,7 +380,7 @@ function renderOpen() {
     const st = orderStatus(o);
     const sel = S.selected.has(o.id);
     const lines = LANES[o.lane].lines.map((l) => LINES[l].icon).join("");
-    return `<div class="order ${sel ? "sel" : ""} ${st.ok ? "" : "locked"}" ${st.ok && !S.suspendedNow ? `data-act="pick" data-id="${o.id}"` : ""}>
+    return `<div class="order ${sel ? "sel" : ""} ${st.ok ? "" : "locked"}" data-card="${o.id}" data-lane="${o.lane}" ${st.ok && !S.suspendedNow ? `data-act="pick" data-id="${o.id}"` : ""}>
       <div class="oh"><span class="emoji">${o.emoji}</span><div><b>${o.from} → ${o.to}</b><small>${o.id} · ${lines}</small></div>${st.ok ? `<span class="check">${sel ? "✔" : ""}</span>` : `<span class="lock">🔒</span>`}</div>
       <p class="speech">“${esc(o.speech)}”</p>
       ${orderFields(o)}
@@ -329,6 +403,7 @@ function renderOpen() {
     ${comply}${ev}
     ${quals.length || railBtn ? `<div class="res">${quals.map(([q, d]) => `<button class="btn ghost" data-act="qual" data-q="${q}">📜 考取${d.name}（${yuan(d.cost)}，下周生效，可接${d.unlocks}）</button>`).join("")}
       ${railBtn ? `<button class="btn ghost" data-act="railplan">🗓️ 提报铁路月计划（下周起 4 周内请求车批复率 90%，临时请求只有 35%）</button>` : ""}</div>` : ""}
+    <p class="hint">💡 沙盘上冒出来的气泡就是客户询价——点气泡或下面的订单卡圈单；鼠标移到卡片上，沙盘会亮出这条线路。</p>
     <div class="bar"><h2>本周订单 <small>${S.orders.length} 张，本周最多接 ${S.capacity} 单 · 已圈 ${picked}</small></h2>
       <button class="btn" data-act="goQuote" ${canGo ? "" : "disabled"}>${picked ? `去报价（${picked} 单）→` : "本周不接单 →"}</button></div>
     ${canGo ? "" : `<p class="muted">先处理上面的客户来电，再去报价。</p>`}
@@ -379,7 +454,7 @@ function renderQuoteCard(o) {
     ${status === "sign" ? `<span class="tag good">✍️ 客户当场签了</span>` : status === "lost" ? `<span class="tag bad">🙅 太贵了，找别家了</span>` : status === "abandon" ? `<span class="tag">已放弃</span>` : status === "maybe" ? `<span class="tag warn">🤔 客户说再看看</span>` : ""}</div>`;
   const info = `<details class="od" ${status && status !== "maybe" ? "" : "open"}><summary>订单详情</summary><p class="speech">“${esc(o.speech)}”</p>${orderFields(o)}${teacherInfo(o)}</details>`;
   if (status === "sign" || status === "lost" || status === "abandon") {
-    return `<div class="qcard ${status}">${head}${info}
+    return `<div class="qcard ${status}" data-card="${o.id}" data-lane="${o.lane}">${head}${info}
       ${status !== "abandon" ? `<div class="summary">方案：${describePlan(q.plan)} · 报价 ${yuan(q.quote)} · 你估的变动成本 ${yuan(q.costIn)}</div>` : ""}</div>`;
   }
   const lines = usableLines(o);
@@ -387,7 +462,7 @@ function renderQuoteCard(o) {
   const plan = planInputs(o, f);
   const cw = chargeableFor(o, planFrom(f));
   const unitHint = { FTL: "整车按车计费（元/车·趟），不论实载", FCL: "按箱计费，不论实载", RAIL: "按箱、按标重计费", MM: f.route === "AIRALL" ? "全程空运按计费重量" : "按箱，各区段分别计费后合并为单一费率" }[f.line];
-  return `<div class="qcard">${head}${info}
+  return `<div class="qcard" data-card="${o.id}" data-lane="${o.lane}" data-route="${f.route || ""}">${head}${info}
     <div class="qf">
       <div class="fi"><label>① 运输方式</label><div class="radios">${lineSel}</div></div>
       ${plan}
@@ -528,6 +603,7 @@ function renderOpsOrder(o) {
   else if (op.stage === "docs") body = renderDocs(o, op);
   else if (op.stage === "decide") body = renderDecide(o);
   else if (op.stage === "event") body = renderEvent(o);
+  else if (op.stage === "transit") body = `<div class="stagebox transit"><h3>④ 在途执行</h3><p>${transitIcon(op.line, q.plan)} 货物在路上了，看沙盘上那辆车——${o.from} → ${o.to}。</p><div class="road"><i></i></div><button class="btn ghost sm" data-act="follow" data-id="${o.id}">🎥 跟车看</button></div>`;
   else if (op.stage === "deliver") body = `<div class="stagebox"><h3>⑤ 交付</h3><p>货已到达${o.to}。${op.delayH ? `（在途耽误约 ${op.delayH} 小时）` : ""}收货人签收后记得取回单——没有回单，财务不能付款。</p><button class="btn" data-act="deliver" data-id="${o.id}">✅ 收货人签收，取回单</button></div>`;
   else if (op.done) body = `<div class="alert good">✅ 已交付，回单已取回，等待结算。</div>`;
   return `<div class="opsbox">${head}${msg}${body}</div>`;
@@ -655,14 +731,57 @@ function checkDocs(id) {
     S.tot.docTotal++;
     if (op.docTries === 1) S.tot.docFirst++;
     op.msg = "✅ 单证齐全、顺序正确。货物出发！"; op.msgKind = "good";
-    op.stage = S.opsEvent && S.opsEvent.orderId === id && !S.opsEvent.choice ? "event" : "deliver";
+    const hasEvent = S.opsEvent && S.opsEvent.orderId === id && !S.opsEvent.choice;
+    if (!startTrip(id, hasEvent)) op.stage = hasEvent ? "event" : "deliver";
   }
   render();
 }
 
+function transitIcon(line, plan) {
+  if (line === "FTL" || line === "LTL") return "🚛";
+  if (line === "FCL" || line === "LCL") return "🚢";
+  if (line === "AIR") return "✈️";
+  if (line === "RAIL") return "🚆";
+  return plan.route === "AIRALL" ? "✈️" : plan.route === "ROADSEA" ? "🚛→🚢" : "🚆→🚢";
+}
+// 在 3D 沙盘上发车：走到一半有事件就停车，到达后等签收
+function startTrip(id, hasEvent) {
+  if (!world) return false;
+  const o = S.orders.find((x) => x.id === id);
+  const q = S.quotes[id], op = S.ops[id], plan = q.plan, round = S.round;
+  const routes = world.routeIds(o.lane, plan.route);
+  if (!routes.length) return false;
+  const leg = { routes, n: plan.line === "FTL" ? plan.n : 1, cold: o.cold, small: plan.line === "LTL", text: plan.line === "LTL" ? "零担快线" : o.cold ? "冷链专线" : "整车专线",
+    own: plan.line === "FTL" && VEHICLES[plan.veh]?.own ? plan.veh : null, boxes: plan.boxes ? Math.min(14, Object.values(plan.boxes).reduce((a, x) => a + x, 0) * 3 + 4) : 8 };
+  const busy = [...Object.values(S.ops)].filter((x) => x.stage === "transit").length;
+  world.dispatch(id, [leg], {
+    label: `${o.emoji} ${o.id} → ${o.to}`,
+    delay: busy * 0.6,
+    pauseAt: hasEvent ? 0.5 : null,
+    onPause: () => {
+      if (!S || S.round !== round || S.phase !== "ops" || op.stage !== "transit") return;
+      op.stage = "event"; S.opsActive = id;
+      world.setTag(id, `⚠ ${S.opsEvent.ev.name}`, "alert");
+      toast(`⚠ ${o.id} 在途出事了：${S.opsEvent.ev.name}`, "bad");
+      render();
+    },
+    onArrive: () => {
+      if (!S || S.round !== round || S.phase !== "ops" || op.stage !== "transit") return;
+      const late = q.r.hours != null ? q.r.hours + op.delayH > o.deadlineH : q.r.arrive + Math.ceil(op.delayH / 24) > o.deadlineDay;
+      op.stage = "deliver";
+      world.setTag(id, late ? `⏰ ${o.id} 超时到达` : `📍 ${o.id} 已到达`, late ? "bad" : "ok");
+      render();
+    },
+  });
+  op.stage = "transit";
+  S.opsActive = id;
+  world.focusLane(o.lane, plan.route);
+  return true;
+}
+
 function renderEvent(o) {
   const ev = S.opsEvent.ev;
-  return `<div class="stagebox ev"><h3>④ 在途执行 · ${ev.icon} ${ev.name}</h3><p>${ev.text}</p>
+  return `<div class="stagebox ev"><h3>④ 在途执行 · ${ev.icon} ${ev.name}</h3><p>${ev.text}${world ? " 车停在半路，等你拿主意。" : ""}</p>
     <div class="opts">${ev.options.map((x, i) => `<button class="opt" data-act="event" data-id="${o.id}" data-i="${i}"><b>${"AB"[i]}</b> ${x.label}</button>`).join("")}</div></div>`;
 }
 function chooseEvent(id, i) {
@@ -680,13 +799,19 @@ function chooseEvent(id, i) {
     else notes.push("这次侥幸没出事。");
   }
   op.msg = `已处置：${notes.join("；") || "无额外费用"}`; op.msgKind = "warn";
-  op.stage = "deliver";
+  if (world && S.ops[id]) { op.stage = "transit"; world.resume(id, { delay: x.delayH ? Math.min(3, x.delayH / 8) : 0 }); world.setTag(id, `${S.orders.find((o) => o.id === id).emoji} ${id} 继续上路`); }
+  else op.stage = "deliver";
   render();
 }
 function deliver(id) {
   const op = S.ops[id];
   op.done = true; op.stage = "done";
   op.msg = "";
+  if (world) {
+    const o = S.orders.find((x) => x.id === id);
+    world.popAt(o.to, `+${S.quotes[id].quote.toLocaleString()} 元`);
+    world.setTag(id, `✅ ${id} 已签收`, "ok");
+  }
   const signed = S.orders.filter((o) => S.quotes[o.id]?.status === "sign");
   const next = signed.find((o) => !S.ops[o.id].done && !S.ops[o.id].failed);
   if (next) S.opsActive = next.id;
@@ -849,6 +974,7 @@ function finish() {
     parent.postMessage({ type: "tp:complete" }, "*");
   } catch { /* 独立打开时没有父页面 */ }
   render();
+  if (world) { world.view("overview"); world.spin(true); }
 }
 
 function renderEnd() {
@@ -982,6 +1108,8 @@ function goQuote(forced) {
   S.phase = "quote";
   startTimer();
   render();
+  const first = S.orders.find((o) => S.selected.has(o.id));
+  if (world && first) world.focusLane(first.lane);
 }
 function goOps(forced) {
   const list = S.orders.filter((o) => S.selected.has(o.id));
@@ -992,6 +1120,7 @@ function goOps(forced) {
   S.phase = "ops";
   startTimer();
   render();
+  if (world) world.view("hq");
 }
 function goSettle(forced) {
   const signed = S.orders.filter((o) => S.quotes[o.id]?.status === "sign");
@@ -1001,6 +1130,9 @@ function goSettle(forced) {
   S.phase = "settle";
   startTimer();
   render();
+  if (world) world.view("overview");
+  const st = S.lastSettle;
+  splash(`<small>第 ${S.round} 周结算</small><b class="${st.net < 0 ? "neg" : "pos"}">${st.net < 0 ? "−" : "＋"}${Math.abs(Math.round(st.net)).toLocaleString()} 元</b><p>净资产 ${wan(netAssets())}</p>`);
 }
 function chooseComply(k) {
   const c = COMPLY_EVENTS[S.comply.id];
@@ -1038,13 +1170,10 @@ document.addEventListener("click", (e) => {
       newGame(setup);
       break;
     }
-    case "pick": {
-      if (S.selected.has(id)) S.selected.delete(id);
-      else if (S.selected.size >= S.capacity) toast(`本周最多接 ${S.capacity} 单——接了不划算的单，就占掉了能赚钱的单`, "bad");
-      else S.selected.add(id);
-      render();
-      break;
-    }
+    case "pick": pickOrder(id); break;
+    case "view": if (world) { world.spin(false); world.view(t.dataset.v); } break;
+    case "togglePanel": panelHidden = !panelHidden; render(); break;
+    case "follow": { const o = S.orders.find((x) => x.id === id); if (world) world.focusLane(o.lane, S.quotes[id].plan.route); break; }
     case "qual": {
       const q = t.dataset.q;
       ask(`花 ${yuan(QUALS[q].cost)} 考取${QUALS[q].name}？下周生效。`, () => {
@@ -1066,7 +1195,7 @@ document.addEventListener("click", (e) => {
     case "goSettle": goSettle(false); break;
     case "submitQuote": submitQuote(id); break;
     case "abandon": S.quotes[id] = { ...(S.quotes[id] || {}), status: "abandon" }; render(); break;
-    case "opsTab": S.opsActive = id; render(); break;
+    case "opsTab": { S.opsActive = id; render(); const o = S.orders.find((x) => x.id === id); if (world) world.focusLane(o.lane, S.quotes[id].plan.route); break; }
     case "step": clickStep(id, t.dataset.s); break;
     case "dg": decideDg(id, t.dataset.v === "1"); break;
     case "adddoc": S.ops[id].docs.push(t.dataset.d); render(); break;
@@ -1076,7 +1205,7 @@ document.addEventListener("click", (e) => {
     case "deliver": deliver(id); break;
     case "nextRound": startRound(); window.scrollTo(0, 0); break;
     case "finish": finish(); window.scrollTo(0, 0); break;
-    case "restart": ask("重新开一局？本局成绩已上报。", () => { S = null; clearInterval(timerHandle); render(); }); break;
+    case "restart": ask("重新开一局？本局成绩已上报。", () => { S = null; clearInterval(timerHandle); if (world) world.clearTrips(); render(); }); break;
     case "askYes": { $("#modal").classList.remove("show"); const f = askYes; askYes = null; if (f) f(); break; }
     case "modal": modal(t.dataset.m); break;
     case "closeModal": $("#modal").classList.remove("show"); break;
@@ -1126,9 +1255,26 @@ function onField(e) {
 document.addEventListener("input", onField);
 document.addEventListener("change", onField);
 
+// 鼠标移到订单卡上：沙盘亮出这条线路
+let hoverLane = "";
+document.addEventListener("mouseover", (e) => {
+  if (!world) return;
+  const c = e.target.closest("[data-lane]");
+  const key = c ? c.dataset.lane + "|" + (c.dataset.route || "") : "";
+  if (key === hoverLane) return;
+  hoverLane = key;
+  world.highlightLane(c ? c.dataset.lane : null, c?.dataset.route || null);
+});
+
+// 3D 沙盘（WebGL 不可用时退回纯面板）
+const world = createWorld($("#scene"), $("#labels"), { onPin: (id) => pinClicked(id) });
+if (!world) document.body.classList.add("no3d");
+else world.spin(true);
+
 // 调试与自动化测试用：只读当前状态
 window.__sandtable = {
   state: () => S,
+  speed: (k) => world && world.setSpeed(k),
   cw: (id) => { const o = S.orders.find((x) => x.id === id); const c = o.basePlan && chargeableFor(o, o.basePlan); return c ? c.v : null; },
 };
 render();
