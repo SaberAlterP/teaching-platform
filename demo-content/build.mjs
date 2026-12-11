@@ -18,5 +18,6 @@ async function bundle(entry, shell, file) {
 
 await bundle("transport-3d.js", "transport-3d.html", "五种运输方式-3D.html");
 await bundle("station/main.js", "station/index.html", "校园快递驿站-岗位实训仿真.html");
+await bundle("sandtable/main.js", "sandtable/index.html", "运输企业经营沙盘.html");
 fs.copyFileSync(src("dispatch-game.html"), out("物流调度小游戏.html"));
 console.log("已生成：", fs.readdirSync(path.join(dir, "dist")).join("，"));

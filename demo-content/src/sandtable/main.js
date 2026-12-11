@@ -1,0 +1,1134 @@
+// 运输企业经营沙盘：界面与回合流程
+import {
+  START_CASH, FIXED_COST, OPS_CAPACITY, LATE_RATE, CREDIT_RATE, LOAN, NODES, LINES, CATS, QUALS, LANES, VEHICLES,
+  BOXES, SEA, AIR, RAIL, MM, LTL_RATE, LTL_HANDLING, PORT_FEE, CFS_FEE, BORDER_FEE, STEPS, CHAINS, DISTRACT, DOCS, ISSUERS, HOLDERS,
+  DOC_REQ, DOC_LINES, POLICIES, OPS_EVENTS, COMPLY_EVENTS, ROLES, RIVALS, dayName,
+} from "./data.js";
+import {
+  makeRng, hashSeed, planCost, describePlan, chargeableFor, customerReaction, generateOrders,
+  scoreGame, sailings, cutoff,
+} from "./engine.js";
+
+const ALL_LINES = ["FTL", "LTL", "FCL", "LCL", "AIR", "RAIL", "MM"];
+const STAGE_LINES = [["FTL", "LTL"], ["FCL", "LCL"], ["AIR", "RAIL"], ["MM"]];
+const STAGE_NAME = ["公路整车＋零担", "＋海运整箱与拼箱", "＋空运、铁路", "＋多式联运"];
+const SCOPES = {
+  progress: { name: "按进度解锁（陆→海→空铁→联运）", lines: null },
+  road: { name: "只开公路（整车＋零担）", lines: ["FTL", "LTL"] },
+  sea: { name: "只开海运（整箱＋拼箱）", lines: ["FCL", "LCL"] },
+  air: { name: "只开空运", lines: ["AIR"] },
+  rail: { name: "只开铁路", lines: ["RAIL"] },
+  mm: { name: "多式联运综合（全部业务）", lines: ALL_LINES },
+  all: { name: "全部开放（资质需自己考）", lines: ALL_LINES, needQual: true },
+};
+const PHASES = [
+  { id: "open", name: "市场开盘", role: "gm" },
+  { id: "quote", name: "报价投标", role: "biz" },
+  { id: "ops", name: "作业执行", role: "ops" },
+  { id: "settle", name: "结算复盘", role: "fin" },
+];
+// 每阶段时长（秒）：方案A 单人局 12 分钟／回合，方案B 团队局 18 分钟／回合
+const TIMES = { A: { open: 120, quote: 360, ops: 180, settle: 60 }, B: { open: 180, quote: 300, ops: 420, settle: 180 } };
+const COMPLY_DEAL = { cleaner: { rev: 2600, cost: 1500, decline: "C" }, overload: { rev: 5600, cost: 3000 } };
+
+const $ = (sel) => document.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const yuan = (x) => (x < 0 ? "−" : "") + Math.abs(Math.round(x)).toLocaleString("zh-CN") + " 元";
+const wan = (x) => (x / 10000).toFixed(2) + " 万";
+const pct = (x) => Math.round(x * 100) + "%";
+
+let S = null; // 整局状态
+let toastTimer = 0;
+
+// ================= 开局 =================
+const setupDefaults = { mode: "A", rounds: 3, scope: "road", seed: "1", company: "", members: "", timer: "soft", teacher: false, docDepth: "auto" };
+let setup = { ...setupDefaults };
+
+function newGame(cfg) {
+  const members = cfg.members.split(/[\s,，、]+/).map((x) => x.trim()).filter(Boolean).slice(0, 6);
+  S = {
+    cfg: { ...cfg, rounds: Number(cfg.rounds), members, company: cfg.company.trim() || (cfg.mode === "A" ? "我的运输公司" : "第一运输公司") },
+    round: 0, phase: "open",
+    cash: START_CASH, receivables: [], loans: 0, sat: 70,
+    quals: { nvocc: false, air: false }, qualReady: {}, railPlan: { from: 0, to: 0 },
+    policy: null, prevPolicy: null, policyRound: 0,
+    pending: [], suspend: 0, capPenalty: 0,
+    history: [{ round: 0, net: START_CASH }],
+    rivals: RIVALS.map((r) => ({ ...r, net: START_CASH, hist: [START_CASH] })),
+    tot: { rework: 0, lost: 0, late: 0, failed: 0, delivered: 0, onTime: 0, violations: [], dgMiss: 0, served: new Set(), loads: [], docFirst: 0, docTotal: 0, cashBreak: false, cwRight: 0, cwTotal: 0 },
+    logs: [],
+  };
+  const single = !SCOPES[cfg.scope].lines || SCOPES[cfg.scope].needQual ? false : true;
+  if (single) S.quals = { nvocc: true, air: true };
+  startRound();
+}
+
+function stageOf(r) {
+  return Math.min(3, Math.floor(((r - 1) * 4) / S.cfg.rounds));
+}
+function openLines(r = S.round) {
+  const sc = SCOPES[S.cfg.scope];
+  if (sc.lines) return sc.lines;
+  const st = stageOf(r);
+  return STAGE_LINES.slice(0, st + 1).flat();
+}
+function teaserLines() {
+  const sc = SCOPES[S.cfg.scope];
+  if (sc.lines) return [];
+  const st = stageOf(S.round);
+  return st < 3 ? STAGE_LINES[st + 1] : [];
+}
+function qualified(line) {
+  const q = CATS[LINES[line].cat].qual;
+  return !q || S.quals[q];
+}
+function usableLines(o) {
+  const open = openLines();
+  return LANES[o.lane].lines.filter((l) => open.includes(l) && qualified(l));
+}
+function orderStatus(o) {
+  const open = openLines();
+  const inStage = LANES[o.lane].lines.filter((l) => open.includes(l));
+  if (!inStage.length) return { ok: false, why: "下一阶段开放" };
+  if (!inStage.some(qualified)) {
+    const q = CATS[LINES[inStage[0]].cat].qual;
+    return { ok: false, why: `缺资质：${QUALS[q].name}` };
+  }
+  return { ok: true };
+}
+function env() {
+  return { policy: S.policy };
+}
+function roleOf(roleId, r = S.round) {
+  if (S.cfg.mode !== "B" || !S.cfg.members.length) return "";
+  const i = ROLES.findIndex((x) => x.id === roleId);
+  const m = S.cfg.members;
+  return m[(i + r - 1) % m.length];
+}
+
+function complianceAt(r) {
+  const N = S.cfg.rounds;
+  const map = {};
+  if (N <= 3) { map[Math.min(2, N)] = "overload"; map[N] = "backdate"; }
+  else {
+    map[3] = "backdate";
+    const c = Math.floor(N / 2) + 1;
+    map[c === 3 ? 4 : c] = "cleaner";
+    let o = N - 2;
+    while (map[o]) o++;
+    if (o <= N) map[o] = "overload";
+  }
+  return map[r] || null;
+}
+
+function startRound() {
+  S.round += 1;
+  const r = S.round;
+  const rng = makeRng(hashSeed(`${S.cfg.seed}@ev${r}`));
+  // 资质：上回合考的，这回合生效
+  for (const [q, at] of Object.entries(S.qualReady)) if (at <= r) { S.quals[q] = true; delete S.qualReady[q]; }
+  // 政策与市场卡：第 2、5、8、11 回合抽
+  S.newPolicy = false;
+  S.prevPolicy = S.policy;
+  if (r >= 2 && (r - 2) % 3 === 0) {
+    const used = S.logs.map((l) => l.policy).filter(Boolean);
+    const pool = Object.keys(POLICIES).filter((p) => p !== "oil" && !used.includes(p));
+    S.policy = r === 2 ? "oil" : rng.pick(pool.length ? pool : Object.keys(POLICIES));
+    S.policyRound = r;
+    S.newPolicy = true;
+  }
+  // 订单：政策刚出的那一周，客户心理价位还按旧行情（所以上周的报价这周就变薄了）
+  const capEnv = { policy: S.newPolicy ? S.prevPolicy : S.policy };
+  const sample = r === 1 && openLines(1).includes("FTL");
+  S.orders = generateOrders({ seed: S.cfg.seed, round: r, env: { policy: S.policy, capEnv }, openLines: openLines(), teaserLines: teaserLines(), sat: S.sat, sample });
+  S.selected = new Set();
+  S.quotes = {};
+  S.forms = {};
+  S.ownUsed = { V42: 0, V96: 0 };
+  S.roundRework = 0;
+  S.roundExtra = []; // 本回合其他收支 [label, amount]
+  S.roundNotes = [];
+  // 产能
+  S.capacity = S.suspend > 0 ? 0 : Math.max(2, OPS_CAPACITY - S.capPenalty);
+  S.suspendedNow = S.suspend > 0;
+  if (S.suspend > 0) S.suspend -= 1;
+  S.capPenalty = 0;
+  // 事件卡
+  const cid = complianceAt(r);
+  S.comply = cid ? { id: cid, choice: null } : null;
+  S.opsEvent = cid ? null : { ev: rng.pick(OPS_EVENTS), orderId: null, choice: null, rollSeed: rng() };
+  S.phase = "open";
+  S.opsActive = null;
+  startTimer();
+  render();
+}
+
+// ================= 计时 =================
+let timerHandle = 0;
+function startTimer() {
+  clearInterval(timerHandle);
+  S.timerEnd = 0;
+  if (S.cfg.timer === "off" || S.phase === "end") return;
+  const sec = TIMES[S.cfg.mode][S.phase];
+  if (!sec) return;
+  S.timerEnd = Date.now() + sec * 1000;
+  S.timerFired = false;
+  timerHandle = setInterval(tick, 500);
+}
+function tick() {
+  const el = $("#timer");
+  if (!S || !S.timerEnd) return;
+  const left = Math.max(0, Math.round((S.timerEnd - Date.now()) / 1000));
+  if (el) {
+    el.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+    el.classList.toggle("urgent", left <= 30);
+  }
+  if (left === 0 && !S.timerFired) {
+    S.timerFired = true;
+    if (S.cfg.timer === "hard") {
+      toast("⏰ 到点停笔！");
+      if (S.phase === "open") goQuote(true);
+      else if (S.phase === "quote") goOps(true);
+      else if (S.phase === "ops") goSettle(true);
+    } else toast("⏰ 本阶段时间到，请尽快完成");
+  }
+}
+
+function toast(msg, kind = "") {
+  const t = $("#toast");
+  t.innerHTML = msg;
+  t.className = "toast show " + kind;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = "toast"), kind === "bad" ? 4200 : 2600);
+}
+
+// ================= 渲染 =================
+function render() {
+  const app = $("#app");
+  if (!S) { app.innerHTML = renderSetup(); return; }
+  if (S.phase === "end") { app.innerHTML = renderEnd(); return; }
+  let body = "";
+  if (S.phase === "open") body = renderOpen();
+  else if (S.phase === "quote") body = renderQuote();
+  else if (S.phase === "ops") body = renderOps();
+  else if (S.phase === "settle") body = renderSettle();
+  app.innerHTML = renderTop() + `<div class="layout"><main>${body}</main><aside>${renderSide()}</aside></div>`;
+  tick();
+}
+
+function renderTop() {
+  const net = netAssets();
+  const ph = PHASES.map((p, i) => {
+    const cur = PHASES.findIndex((x) => x.id === S.phase);
+    const who = roleOf(p.role);
+    return `<div class="ph ${i === cur ? "cur" : i < cur ? "done" : ""}"><b>${i + 1}</b>${p.name}${who ? `<small>${ROLES.find((r) => r.id === p.role).name}·${esc(who)}</small>` : ""}</div>`;
+  }).join("");
+  return `<header class="top">
+    <div class="brand"><span class="logo">🚛</span><div><b>${esc(S.cfg.company)}</b><small>${S.cfg.mode === "A" ? "方案A 单人独资" : "方案B 团队分工"} · 局号 ${esc(S.cfg.seed)}</small></div></div>
+    <div class="round">第 <b>${S.round}</b> / ${S.cfg.rounds} 周</div>
+    <div class="phases">${ph}</div>
+    <div class="kpis">
+      <div class="kpi"><small>现金</small><b class="${S.cash < 0 ? "neg" : ""}">${wan(S.cash)}</b></div>
+      <div class="kpi"><small>净资产</small><b>${wan(net)}</b></div>
+      ${S.timerEnd ? `<div class="kpi"><small>${S.cfg.timer === "hard" ? "硬计时" : "计时"}</small><b id="timer">--:--</b></div>` : ""}
+    </div>
+    <div class="tools"><button class="btn ghost sm" data-act="modal" data-m="card">📇 速查卡</button><button class="btn ghost sm" data-act="modal" data-m="map">🗺️ 地图</button><button class="btn ghost sm" data-act="modal" data-m="rules">📘 规则</button>${S.cfg.teacher ? `<button class="btn ghost sm" data-act="modal" data-m="board">🧑‍🏫 大盘</button>` : ""}</div>
+  </header>`;
+}
+
+function netAssets() {
+  return S.cash + S.receivables.reduce((a, r) => a + r.amt, 0) - S.loans;
+}
+
+function renderSide() {
+  const rank = [{ name: S.cfg.company, net: netAssets(), me: true }, ...S.rivals.map((r) => ({ name: r.name, net: r.net }))].sort((a, b) => b.net - a.net);
+  const pol = S.policy ? POLICIES[S.policy] : null;
+  const st = SCOPES[S.cfg.scope].lines ? SCOPES[S.cfg.scope].name : `阶段 ${stageOf(S.round) + 1}：${STAGE_LINES.slice(0, stageOf(S.round) + 1).map((_, i) => STAGE_NAME[i]).join("")}`;
+  const roster = S.cfg.mode === "B" && S.cfg.members.length
+    ? `<div class="card"><h4>本周岗位</h4>${ROLES.map((r) => `<div class="row"><span>${r.name}</span><b>${esc(roleOf(r.id))}</b></div>`).join("")}</div>` : "";
+  return `
+    <div class="card"><h4>经营排行（净资产）</h4>${rank.map((r, i) => `<div class="row ${r.me ? "me" : ""}"><span>${i + 1}. ${esc(r.name)}</span><b>${wan(r.net)}</b></div>`).join("")}
+      ${sparkline()}</div>
+    ${roster}
+    <div class="card"><h4>本局业务</h4><p class="muted">${esc(st)}</p>
+      <div class="lines">${ALL_LINES.map((l) => { const open = openLines().includes(l); const q = qualified(l); return `<span class="chip ${open && q ? "on" : open ? "warn" : ""}" title="${open ? (q ? "可接单" : "缺资质") : "未开放"}">${LINES[l].icon} ${LINES[l].name}</span>`; }).join("")}</div>
+    </div>
+    <div class="card"><h4>资源</h4>
+      <div class="row"><span>4.2 m 厢车</span><b>${VEHICLES.V42.trips - (S.ownUsed?.V42 || 0)} / ${VEHICLES.V42.trips} 趟</b></div>
+      <div class="row"><span>9.6 m 厢车</span><b>${VEHICLES.V96.trips - (S.ownUsed?.V96 || 0)} / ${VEHICLES.V96.trips} 趟</b></div>
+      <div class="row"><span>本周作业名额</span><b>${S.capacity} 单</b></div>
+      <div class="row"><span>海运资质</span><b>${S.quals.nvocc ? "✅" : S.qualReady.nvocc ? "⏳ 下周生效" : "—"}</b></div>
+      <div class="row"><span>空运资质</span><b>${S.quals.air ? "✅" : S.qualReady.air ? "⏳ 下周生效" : "—"}</b></div>
+      ${openLines().includes("RAIL") || openLines().includes("MM") ? `<div class="row"><span>铁路月计划</span><b>${railPlanActive() ? `✅ 至第 ${S.railPlan.to} 周` : S.railPlan.from > S.round ? "⏳ 下周生效" : "未提报"}</b></div>` : ""}
+    </div>
+    ${pol ? `<div class="card policy"><h4>${pol.icon} 当前政策：${pol.name}</h4><p>${pol.text}</p></div>` : ""}
+  `;
+}
+function railPlanActive(r = S.round) {
+  return S.railPlan.from <= r && r <= S.railPlan.to && S.railPlan.from > 0;
+}
+function sparkline() {
+  const all = [S.history.map((h) => h.net), ...S.rivals.map((r) => r.hist)];
+  const flat = all.flat();
+  const lo = Math.min(...flat), hi = Math.max(...flat);
+  const W = 240, H = 70, n = Math.max(2, S.cfg.rounds + 1);
+  const pts = (arr) => arr.map((v, i) => `${(i / (n - 1)) * W},${H - 4 - ((v - lo) / (hi - lo || 1)) * (H - 8)}`).join(" ");
+  const colors = ["#94a3b8", "#cbd5e1", "#a8b5c7"];
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    ${S.rivals.map((r, i) => `<polyline fill="none" stroke="${colors[i]}" stroke-width="1.5" points="${pts(r.hist)}"/>`).join("")}
+    <polyline fill="none" stroke="var(--brand)" stroke-width="2.5" points="${pts(all[0])}"/></svg>`;
+}
+
+// ---------- 订单卡 ----------
+function orderFields(o) {
+  const special = [o.cold ? "全程冷藏" : "", o.dg ? "无（客户口述）" : "", !o.cold && !o.dg ? "无" : ""].filter(Boolean).join("，");
+  const time = o.deadlineH ? `${o.deadlineH} 小时内送达` : `${dayName(o.readyDay)}备货，${dayName(o.deadlineDay)}前到达`;
+  return `<dl class="fields">
+    <dt>货名</dt><dd>${esc(o.cargo)}（${esc(o.pack)}）</dd>
+    <dt>件数</dt><dd>${o.pieces} 件</dd>
+    <dt>单件尺寸</dt><dd>${o.dims.join("×")} cm</dd>
+    <dt>毛重</dt><dd>${o.kg.toLocaleString()} kg</dd>
+    <dt>起讫地</dt><dd>${o.from} → ${o.to}</dd>
+    <dt>时限</dt><dd>${time}</dd>
+    <dt>特殊要求</dt><dd>${special}</dd>
+    <dt>结算方式</dt><dd>${o.pay}</dd></dl>`;
+}
+function teacherInfo(o) {
+  if (!S.cfg.teacher) return "";
+  return `<div class="teacher">🧑‍🏫 底价 ${o.base ?? "—"} 元 · 上限 ${o.cap ?? "—"} 元 · ${describePlan(o.basePlan)}</div>`;
+}
+
+// ================= 阶段①：市场开盘 =================
+function renderOpen() {
+  const pol = S.newPolicy ? POLICIES[S.policy] : null;
+  const picked = S.selected.size;
+  let cards = S.orders.map((o) => {
+    const st = orderStatus(o);
+    const sel = S.selected.has(o.id);
+    const lines = LANES[o.lane].lines.map((l) => LINES[l].icon).join("");
+    return `<div class="order ${sel ? "sel" : ""} ${st.ok ? "" : "locked"}" ${st.ok && !S.suspendedNow ? `data-act="pick" data-id="${o.id}"` : ""}>
+      <div class="oh"><span class="emoji">${o.emoji}</span><div><b>${o.from} → ${o.to}</b><small>${o.id} · ${lines}</small></div>${st.ok ? `<span class="check">${sel ? "✔" : ""}</span>` : `<span class="lock">🔒</span>`}</div>
+      <p class="speech">“${esc(o.speech)}”</p>
+      ${orderFields(o)}
+      ${st.ok ? "" : `<div class="why">${st.why}</div>`}
+      ${teacherInfo(o)}
+    </div>`;
+  }).join("");
+  const comply = S.comply ? renderComply() : "";
+  const ev = S.opsEvent ? `<div class="evcard"><span class="ei">${S.opsEvent.ev.icon}</span><div><b>本周事件卡：${S.opsEvent.ev.name}</b><p>${S.opsEvent.ev.text} 作业执行时会落到你的一票${S.opsEvent.ev.cats.length > 3 ? "" : S.opsEvent.ev.cats.map((c) => CATS[c].name).join("／")}单上。</p></div></div>` : "";
+  const quals = Object.entries(QUALS).filter(([q]) => {
+    if (S.quals[q] || S.qualReady[q]) return false;
+    const lines = ALL_LINES.filter((l) => CATS[LINES[l].cat].qual === q);
+    return lines.some((l) => openLines().includes(l));
+  });
+  const railBtn = (openLines().includes("RAIL") || openLines().includes("MM")) && !(S.railPlan.to >= S.round + 1);
+  const canGo = !S.comply || S.comply.choice;
+  return `
+    ${S.suspendedNow ? `<div class="alert bad">⛔ 本周停业整顿：不能接新单，固定成本照付。</div>` : ""}
+    ${pol ? `<div class="policycard"><div class="pi">${pol.icon}</div><div><small>政策与市场卡</small><h3>${pol.name}</h3><p>${pol.text}</p><p class="ask">课堂追问：${pol.ask}</p></div></div>` : ""}
+    ${comply}${ev}
+    ${quals.length || railBtn ? `<div class="res">${quals.map(([q, d]) => `<button class="btn ghost" data-act="qual" data-q="${q}">📜 考取${d.name}（${yuan(d.cost)}，下周生效，可接${d.unlocks}）</button>`).join("")}
+      ${railBtn ? `<button class="btn ghost" data-act="railplan">🗓️ 提报铁路月计划（下周起 4 周内请求车批复率 90%，临时请求只有 35%）</button>` : ""}</div>` : ""}
+    <div class="bar"><h2>本周订单 <small>${S.orders.length} 张，本周最多接 ${S.capacity} 单 · 已圈 ${picked}</small></h2>
+      <button class="btn" data-act="goQuote" ${canGo ? "" : "disabled"}>${picked ? `去报价（${picked} 单）→` : "本周不接单 →"}</button></div>
+    ${canGo ? "" : `<p class="muted">先处理上面的客户来电，再去报价。</p>`}
+    <div class="orders">${cards}</div>`;
+}
+
+function renderComply() {
+  const c = COMPLY_EVENTS[S.comply.id];
+  const deal = COMPLY_DEAL[S.comply.id];
+  const chosen = S.comply.choice;
+  return `<div class="comply"><div class="ci">${c.icon}</div><div class="cb"><small>合规事件卡 · 客户来电</small><h3>${c.name}</h3><p>${c.text}</p>
+    ${deal ? `<p class="muted">这单合同额 ${yuan(deal.rev)}，正常成本约 ${yuan(deal.cost)}。</p>` : ""}
+    <div class="opts">${c.options.map((o) => `<button class="opt ${chosen === o.key ? "sel" : ""}" ${chosen ? "disabled" : `data-act="comply" data-k="${o.key}"`}><b>${o.key}</b> ${o.label}${chosen === o.key ? `<small>${o.now}</small>` : ""}</button>`).join("")}</div>
+    ${chosen ? `<p class="muted">已决定。后果可能在以后几周才显形。</p>` : `<p class="muted">没有标准答案提示，选了就不能改。</p>`}
+  </div></div>`;
+}
+
+// ================= 阶段②：报价投标 =================
+function form(o) {
+  if (!S.forms[o.id]) {
+    const lines = usableLines(o);
+    S.forms[o.id] = { line: lines[0], veh: "", n: 1, boxes: { "20GP": 0, "40GP": 0, "40HQ": 0 }, sail: 0, route: "", cw: "", cost: "", quote: "" };
+  }
+  return S.forms[o.id];
+}
+function planFrom(f) {
+  return { line: f.line, veh: f.veh, n: +f.n || 1, boxes: f.boxes, sail: +f.sail, route: f.route };
+}
+function ownLeft() {
+  return { V42: VEHICLES.V42.trips - S.ownUsed.V42, V96: VEHICLES.V96.trips - S.ownUsed.V96 };
+}
+
+function renderQuote() {
+  const list = S.orders.filter((o) => S.selected.has(o.id));
+  if (!list.length) return `<div class="bar"><h2>报价投标</h2><button class="btn" data-act="goOps">去作业执行 →</button></div><p class="muted">本周没有圈单。</p>`;
+  const done = list.every((o) => S.quotes[o.id] && ["sign", "lost", "abandon"].includes(S.quotes[o.id].status));
+  return `<div class="bar"><h2>报价投标 <small>算清三笔账：计费重量 → 运费 → 变动成本＋毛利＝报价</small></h2>
+    <button class="btn" data-act="goOps" ${done ? "" : ""}>${done ? "去作业执行 →" : "结束报价 →"}</button></div>
+    <p class="muted">客户只会回答“签了／再看看／太贵了”，不告诉你对错。报高了丢单，报低了自己亏。</p>
+    <div class="qlist">${list.map(renderQuoteCard).join("")}</div>`;
+}
+
+function renderQuoteCard(o) {
+  const q = S.quotes[o.id];
+  const f = form(o);
+  const status = q?.status;
+  const head = `<div class="oh"><span class="emoji">${o.emoji}</span><div><b>${o.from} → ${o.to} · ${esc(o.cargo)}</b><small>${o.id}</small></div>
+    ${status === "sign" ? `<span class="tag good">✍️ 客户当场签了</span>` : status === "lost" ? `<span class="tag bad">🙅 太贵了，找别家了</span>` : status === "abandon" ? `<span class="tag">已放弃</span>` : status === "maybe" ? `<span class="tag warn">🤔 客户说再看看</span>` : ""}</div>`;
+  const info = `<details class="od" ${status && status !== "maybe" ? "" : "open"}><summary>订单详情</summary><p class="speech">“${esc(o.speech)}”</p>${orderFields(o)}${teacherInfo(o)}</details>`;
+  if (status === "sign" || status === "lost" || status === "abandon") {
+    return `<div class="qcard ${status}">${head}${info}
+      ${status !== "abandon" ? `<div class="summary">方案：${describePlan(q.plan)} · 报价 ${yuan(q.quote)} · 你估的变动成本 ${yuan(q.costIn)}</div>` : ""}</div>`;
+  }
+  const lines = usableLines(o);
+  const lineSel = lines.map((l) => `<label class="radio ${f.line === l ? "on" : ""}"><input type="radio" name="line-${o.id}" value="${l}" data-f="line" data-id="${o.id}" ${f.line === l ? "checked" : ""}> ${LINES[l].icon} ${LINES[l].name}</label>`).join("");
+  const plan = planInputs(o, f);
+  const cw = chargeableFor(o, planFrom(f));
+  const unitHint = { FTL: "整车按车计费（元/车·趟），不论实载", FCL: "按箱计费，不论实载", RAIL: "按箱、按标重计费", MM: f.route === "AIRALL" ? "全程空运按计费重量" : "按箱，各区段分别计费后合并为单一费率" }[f.line];
+  return `<div class="qcard">${head}${info}
+    <div class="qf">
+      <div class="fi"><label>① 运输方式</label><div class="radios">${lineSel}</div></div>
+      ${plan}
+      <div class="fi"><label>② 计费</label>${cw ? `<div class="inl"><input type="number" step="0.5" min="0" data-f="cw" data-id="${o.id}" value="${esc(f.cw)}" placeholder="${cw.label}"><span>${cw.unit}</span></div>` : `<p class="muted sm">${unitHint || ""}</p>`}</div>
+      <div class="fi"><label>③ 变动成本（自己算）</label><div class="inl"><input type="number" min="0" data-f="cost" data-id="${o.id}" value="${esc(f.cost)}" placeholder="运费＋杂费"><span>元</span></div></div>
+      <div class="fi"><label>④ 报价</label><div class="inl"><input type="number" min="0" data-f="quote" data-id="${o.id}" value="${esc(f.quote)}" placeholder="报给客户的价"><span>元</span></div><small class="margin" id="mg-${o.id}">${marginText(f)}</small></div>
+      ${q?.reason ? `<div class="alert bad">🚫 调度退回：${esc(q.reason)}</div>` : ""}
+      ${status === "maybe" ? `<div class="alert warn">客户说再看看……你还有一次改价机会。</div>` : ""}
+      <div class="actions"><button class="btn" data-act="submitQuote" data-id="${o.id}">${status === "maybe" ? "重新报价" : "报给客户"}</button><button class="btn ghost" data-act="abandon" data-id="${o.id}">放弃这单</button></div>
+    </div></div>`;
+}
+function marginText(f) {
+  const c = +f.cost, p = +f.quote;
+  if (!c || !p) return "";
+  return `按你估的成本，毛利 ${yuan(p - c)}（毛利率 ${pct((p - c) / p)}）`;
+}
+
+function planInputs(o, f) {
+  const id = o.id;
+  if (f.line === "FTL") {
+    const left = ownLeft();
+    const opts = Object.entries(VEHICLES).map(([k, v]) => {
+      const extra = v.own ? `，本周剩 ${left[k]} 趟` : v.cold ? `，日租 ${v.dayRent}${S.policy === "fruit" ? "（旺季×1.5）" : ""}` : `，租金 ${v.rent}`;
+      return `<option value="${k}" ${f.veh === k ? "selected" : ""}>${v.name}：${v.t} t／${v.m3} m³${extra}</option>`;
+    }).join("");
+    return `<div class="fi"><label>调度：选车型</label><div class="inl"><select data-f="veh" data-id="${id}"><option value="">— 选车 —</option>${opts}</select>
+      <span>×</span><select data-f="n" data-id="${id}">${[1, 2, 3].map((n) => `<option ${+f.n === n ? "selected" : ""}>${n}</option>`).join("")}</select><span>台</span></div>${loadHint(o, f)}</div>`;
+  }
+  if (f.line === "FCL" || f.line === "RAIL" || (f.line === "MM" && f.route && f.route !== "AIRALL")) {
+    const boxes = Object.keys(BOXES).map((k) => `<span class="box">${k}<small>${BOXES[k].m3} m³／${BOXES[k].t} t</small><select data-f="box" data-k="${k}" data-id="${id}">${[0, 1, 2, 3, 4].map((n) => `<option ${f.boxes[k] === n ? "selected" : ""}>${n}</option>`).join("")}</select></span>`).join("");
+    const mm = f.line === "MM" ? mmRoute(o, f) : "";
+    const sail = f.line === "FCL" ? sailSelect(o, f) : "";
+    return `${mm}<div class="fi"><label>调度：箱型与箱量</label><div class="boxes">${boxes}</div>${loadHint(o, f)}</div>${sail}`;
+  }
+  if (f.line === "LCL") return sailSelect(o, f);
+  if (f.line === "MM") return mmRoute(o, f);
+  if (f.line === "AIR") return `<div class="fi"><label>调度：航班</label><p class="muted sm">南宁—曼谷 每天直飞，含地面约 6 小时。</p></div>`;
+  return "";
+}
+function loadHint(o, f) {
+  const r = planCost(o, planFrom(f), env(), { ownLeft: ownLeft() });
+  if (!r.ok || r.load == null) return "";
+  return `<small class="muted">装载率 ${pct(r.load)}</small>`;
+}
+function sailSelect(o, f) {
+  const port = LANES[o.lane].port;
+  const list = sailings(port, 1, 14);
+  const rows = list.map((s) => `<option value="${s}" ${+f.sail === s ? "selected" : ""}>${dayName(s)}开船 · 截港 ${dayName(cutoff(s))} · 到港 ${dayName(s + SEA[port].transit + (S.policy === "jam" ? 2 : 0))}</option>`).join("");
+  return `<div class="fi"><label>调度：船期（北部湾港—${SEA[port].name}，${SEA[port].every} 天一班，航程 ${SEA[port].transit} 天${S.policy === "jam" ? "，拥堵等泊＋2 天" : ""}）</label>
+    <select data-f="sail" data-id="${o.id}"><option value="0">— 选船期 —</option>${rows}</select></div>`;
+}
+function mmRoute(o, f) {
+  const opts = Object.entries(MM.plans).map(([k, p]) => {
+    let d = p.days;
+    if (k === "SEARAIL" && S.policy === "canal") d -= 1;
+    if (k !== "AIRALL" && S.policy === "jam") d += 2;
+    return `<label class="radio ${f.route === k ? "on" : ""}"><input type="radio" name="route-${o.id}" value="${k}" data-f="route" data-id="${o.id}" ${f.route === k ? "checked" : ""}> ${p.name}<small>全程约 ${d} 天</small></label>`;
+  }).join("");
+  return `<div class="fi"><label>方案设计：比选通道（时效、成本、可靠性三个数一起摆）</label><div class="radios col">${opts}</div></div>`;
+}
+
+function submitQuote(id) {
+  const o = S.orders.find((x) => x.id === id);
+  const f = form(o);
+  const plan = planFrom(f);
+  const quote = Math.round(+f.quote);
+  const costIn = Math.round(+f.cost);
+  const cwNeed = chargeableFor(o, plan);
+  if (cwNeed && !(+f.cw > 0)) return toast(`先算${cwNeed.label}`, "bad");
+  if (!(costIn > 0)) return toast("先算变动成本", "bad");
+  if (!(quote > 0)) return toast("报价还没填", "bad");
+  const r = planCost(o, plan, env(), { ownLeft: ownLeft() });
+  const prev = S.quotes[id];
+  if (!r.ok) {
+    S.quotes[id] = { ...(prev || {}), status: prev?.status === "maybe" ? "maybe" : "", reason: r.reason };
+    render();
+    return;
+  }
+  const react = customerReaction(quote, o.cap, prev?.status === "maybe");
+  S.quotes[id] = { status: react, plan, quote, costIn, cwIn: cwNeed ? +f.cw : null, cwTrue: cwNeed ? cwNeed.v : null, cwUnit: cwNeed?.unit, r, reason: "" };
+  if (react === "sign") {
+    if (plan.line === "FTL" && VEHICLES[plan.veh].own) S.ownUsed[plan.veh] += plan.n;
+    toast(`✍️ ${o.to}的客户当场签了`, "good");
+  } else if (react === "maybe") toast("🤔 客户说再看看");
+  else { toast("🙅 客户说太贵了，找别家了", "bad"); S.sat = Math.max(0, S.sat - 1); }
+  render();
+}
+
+// ================= 阶段③：作业执行 =================
+function setupOps() {
+  const signed = S.orders.filter((o) => S.quotes[o.id]?.status === "sign");
+  S.ops = {};
+  const rng = makeRng(hashSeed(`${S.cfg.seed}@ops${S.round}`));
+  for (const o of signed) {
+    const line = S.quotes[o.id].plan.line;
+    const pool = rng.shuffle([...CHAINS[line], ...DISTRACT[line]]);
+    S.ops[o.id] = { line, pool, chain: [], docs: [], parties: {}, docTries: 0, stage: "chain", extras: [], delayH: 0, done: false, failed: false, msg: "" };
+  }
+  // 作业类事件落到哪一票
+  if (S.opsEvent) {
+    const cand = signed.filter((o) => S.opsEvent.ev.cats.includes(LINES[S.quotes[o.id].plan.line].cat));
+    S.opsEvent.orderId = cand.length ? rng.pick(cand).id : null;
+  }
+  S.opsActive = signed[0]?.id || null;
+}
+
+function renderOps() {
+  const signed = S.orders.filter((o) => S.quotes[o.id]?.status === "sign");
+  if (!signed.length) return `<div class="bar"><h2>作业执行</h2><button class="btn" data-act="goSettle">去结算 →</button></div><p class="muted">本周没有成交的订单。</p>`;
+  const tabs = signed.map((o) => {
+    const op = S.ops[o.id];
+    const seg = segments(o);
+    return `<button class="otab ${S.opsActive === o.id ? "on" : ""} ${op.done ? "done" : ""} ${op.failed ? "fail" : ""}" data-act="opsTab" data-id="${o.id}">${o.emoji} ${o.to}<small>${LINES[op.line].name}</small><span class="seg">${seg}</span></button>`;
+  }).join("");
+  const o = signed.find((x) => x.id === S.opsActive) || signed[0];
+  const allDone = signed.every((x) => S.ops[x.id].done || S.ops[x.id].failed);
+  return `<div class="bar"><h2>作业执行 <small>每票货走完五段闭环；点错会被退回，本周返工 ${S.roundRework} 次</small></h2>
+    <button class="btn" data-act="goSettle">${allDone ? "去结算 →" : "结束作业 →"}</button></div>
+    <div class="otabs">${tabs}</div>
+    ${renderOpsOrder(o)}`;
+}
+function segments(o) {
+  const op = S.ops[o.id];
+  const names = ["询价受理", "方案设计", "单证作业", "在途执行", "交付结算"];
+  const st = [true, true, op.stage !== "chain" && op.stage !== "docs" || op.done, op.done, false];
+  if (op.failed) return `<i class="x">✖ 失败</i>`;
+  return names.map((n, i) => `<i class="${st[i] ? "on" : ""}" title="${n}"></i>`).join("");
+}
+
+function renderOpsOrder(o) {
+  const op = S.ops[o.id];
+  const q = S.quotes[o.id];
+  const head = `<div class="opshead"><span class="emoji">${o.emoji}</span><div><b>${o.from} → ${o.to} · ${esc(o.cargo)} · ${o.pieces} 件 / ${o.kg.toLocaleString()} kg</b><small>${LINES[op.line].name} · ${describePlan(q.plan)} · 合同额 ${yuan(q.quote)}</small></div></div>`;
+  const msg = op.msg ? `<div class="alert ${op.msgKind || "bad"}">${op.msg}</div>` : "";
+  if (op.failed) return `<div class="opsbox">${head}${msg}<div class="alert bad">这票货失败了：${esc(op.failReason)}</div></div>`;
+  let body = "";
+  if (op.stage === "chain") body = renderChain(o, op);
+  else if (op.stage === "docs") body = renderDocs(o, op);
+  else if (op.stage === "decide") body = renderDecide(o);
+  else if (op.stage === "event") body = renderEvent(o);
+  else if (op.stage === "deliver") body = `<div class="stagebox"><h3>⑤ 交付</h3><p>货已到达${o.to}。${op.delayH ? `（在途耽误约 ${op.delayH} 小时）` : ""}收货人签收后记得取回单——没有回单，财务不能付款。</p><button class="btn" data-act="deliver" data-id="${o.id}">✅ 收货人签收，取回单</button></div>`;
+  else if (op.done) body = `<div class="alert good">✅ 已交付，回单已取回，等待结算。</div>`;
+  return `<div class="opsbox">${head}${msg}${body}</div>`;
+}
+
+function renderChain(o, op) {
+  const need = CHAINS[op.line];
+  const slots = need.map((s, i) => `<div class="slot ${op.chain[i] ? "fill" : ""}"><b>${i + 1}</b>${op.chain[i] ? STEPS[op.chain[i]].t : ""}</div>`).join("");
+  const pool = op.pool.filter((s) => !op.chain.includes(s)).map((s) => `<button class="step" data-act="step" data-id="${o.id}" data-s="${s}">${STEPS[s].t}</button>`).join("");
+  return `<div class="stagebox"><h3>作业流水线 <small>按业务顺序点工序卡（混有别的业务线的干扰卡）</small></h3>
+    <div class="slots">${slots}</div><div class="pool">${pool}</div></div>`;
+}
+
+function clickStep(id, s) {
+  const op = S.ops[id];
+  const o = S.orders.find((x) => x.id === id);
+  const need = CHAINS[op.line];
+  const next = need[op.chain.length];
+  if (s === next) {
+    op.chain.push(s);
+    op.msg = "";
+    // 特殊关卡
+    if (s === "a4") { op.stage = "decide"; op.decide = "dg"; }
+    if (s === "r1" || (s === "m4" && S.quotes[id].plan.route === "SEARAIL")) return railRequest(o, op);
+    if (op.chain.length === need.length) { op.stage = "docs"; op.msg = "流水线走通了。下一步：把单证按顺序排进流水线。"; op.msgKind = "good"; }
+  } else {
+    S.roundRework++; S.tot.rework++;
+    if (need.includes(s)) op.msg = `↩️ 退回：“${STEPS[s].early || "顺序不对。"}”`;
+    else {
+      const other = Object.keys(CHAINS).find((k) => CHAINS[k].includes(s));
+      op.msg = `↩️ 退回：“「${STEPS[s].t}」是${LINES[other].name}的工序，你这票走的是${LINES[op.line].name}。”`;
+    }
+    op.msgKind = "bad";
+  }
+  render();
+}
+
+function railRequest(o, op) {
+  const active = railPlanActive();
+  const p = active ? 0.9 : 0.35;
+  const rng = makeRng(hashSeed(`${S.cfg.seed}@rail${S.round}${o.id}`));
+  const ok = rng() < p;
+  if (ok) { op.msg = `🚆 请求车批下来了（${active ? "有月计划，批复率 90%" : "临时请求，批复率只有 35%，运气不错"}）。`; op.msgKind = "good"; }
+  else {
+    op.delayH += 24 * 7;
+    op.extras.push(["请求车未批，货在货场等一周：保管费", 500]);
+    op.msg = `🚫 请求车没批下来（${active ? "有月计划也有 10% 的可能批不下" : "没报月计划，临时插单批复率只有 35%"}）——货要等一周，产生保管费 500 元。`;
+    op.msgKind = "bad";
+  }
+  const need = CHAINS[op.line];
+  if (op.chain.length === need.length) op.stage = "docs";
+  render();
+}
+
+function renderDecide(o) {
+  const op = S.ops[o.id];
+  if (op.decide === "dg") {
+    return `<div class="stagebox"><h3>安检申报 · 判定货物性质</h3><p>货名：<b>${esc(o.cargo)}</b>，${o.pieces} 件。${o.dgClaim ? `客户说：“${esc(o.dgClaim)}”` : ""}</p>
+      <p>这票货怎么过安检？</p>
+      <div class="opts"><button class="opt" data-act="dg" data-id="${o.id}" data-v="0"><b>A</b> 按普通货物安检申报</button>
+      <button class="opt" data-act="dg" data-id="${o.id}" data-v="1"><b>B</b> 按危险品（DGR）处置：做鉴定、用专用包装再申报</button></div></div>`;
+  }
+  return "";
+}
+function decideDg(id, v) {
+  const op = S.ops[id];
+  const o = S.orders.find((x) => x.id === id);
+  if (o.dg && !v) {
+    op.failed = true;
+    op.failReason = `${o.cargo}含锂电池，属第 9 类危险品。按普货申报，安检不合格退货：本单无收入，地面操作费照付，按合同额 20% 赔付客户。`;
+    S.tot.dgMiss++;
+    op.msg = "🚨 安检不合格，退货！";
+  } else if (!o.dg && v) {
+    op.extras.push(["多做了一次危品鉴定（普货）", AIR.dgCheck]);
+    op.msg = `鉴定结果：普通货物。多花了 ${AIR.dgCheck} 元鉴定费。`; op.msgKind = "warn";
+    op.stage = "chain";
+  } else {
+    op.msg = o.dg ? "✅ 识别正确：锂电池属第 9 类危险品，已做鉴定和专用包装（费用 1200 元已在成本里）。" : "✅ 普通货物，安检通过。";
+    op.msgKind = "good";
+    op.stage = "chain";
+  }
+  render();
+}
+
+function renderDocs(o, op) {
+  const deep = docDeep();
+  const pool = Object.keys(DOCS).filter((d) => !op.docs.includes(d));
+  const rows = op.docs.map((d, i) => `<div class="docrow"><b>${i + 1}</b><span class="dn">${DOCS[d].name}</span>
+    ${deep ? `<select data-f="issuer" data-d="${d}" data-id="${o.id}"><option value="">签发人…</option>${ISSUERS.map((x) => `<option ${op.parties[d]?.issuer === x ? "selected" : ""}>${x}</option>`).join("")}</select>
+    <select data-f="holder" data-d="${d}" data-id="${o.id}"><option value="">持单人…</option>${HOLDERS.map((x) => `<option ${op.parties[d]?.holder === x ? "selected" : ""}>${x}</option>`).join("")}</select>` : ""}
+    <button class="x" data-act="undoc" data-id="${o.id}" data-d="${d}">✕</button></div>`).join("");
+  return `<div class="stagebox"><h3>③ 单证作业 <small>从单证池里挑出这票货要用的单证，按业务顺序排进流水线${deep ? "，并填对签发人和持单人" : ""}</small></h3>
+    <div class="docpool">${pool.map((d) => `<button class="doc" data-act="adddoc" data-id="${o.id}" data-d="${d}">📄 ${DOCS[d].name}</button>`).join("")}</div>
+    <div class="docline">${rows || `<p class="muted">流水线还是空的。</p>`}</div>
+    <button class="btn" data-act="checkDocs" data-id="${o.id}">提交单证</button></div>`;
+}
+function docDeep() {
+  if (S.cfg.docDepth === "full") return true;
+  if (S.cfg.docDepth === "key") return false;
+  return S.cfg.mode === "B";
+}
+function checkDocs(id) {
+  const op = S.ops[id];
+  const need = DOC_REQ[op.line];
+  const got = op.docs;
+  let err = "";
+  const extra = got.find((d) => !need.includes(d));
+  if (extra) err = `“你这张是${DOCS[extra].name}（${DOC_LINES[extra]}），这票走${LINES[op.line].name}用不上。”`;
+  else if (got.length < need.length) { const miss = need.find((d) => !got.includes(d)); err = `“少了${DOCS[miss].name}，下一环节不收。”`; }
+  else if (got.join() !== need.join()) err = "“单证顺序不对——按业务发生的先后排，前一张没出，后一张没法签。”";
+  else if (docDeep()) {
+    for (const d of got) {
+      const p = op.parties[d] || {};
+      if (p.issuer !== DOCS[d].issuer || p.holder !== DOCS[d].holder) {
+        err = p.issuer === DOCS[d].holder && p.holder === DOCS[d].issuer ? `“${DOCS[d].name}的签发人和持单人填反了。”` : `“${DOCS[d].name}的签发人或持单人不对，退回重填。”`;
+        break;
+      }
+    }
+  }
+  op.docTries++;
+  if (err) {
+    S.roundRework++; S.tot.rework++;
+    op.msg = "↩️ 退回：" + err; op.msgKind = "bad";
+  } else {
+    S.tot.docTotal++;
+    if (op.docTries === 1) S.tot.docFirst++;
+    op.msg = "✅ 单证齐全、顺序正确。货物出发！"; op.msgKind = "good";
+    op.stage = S.opsEvent && S.opsEvent.orderId === id && !S.opsEvent.choice ? "event" : "deliver";
+  }
+  render();
+}
+
+function renderEvent(o) {
+  const ev = S.opsEvent.ev;
+  return `<div class="stagebox ev"><h3>④ 在途执行 · ${ev.icon} ${ev.name}</h3><p>${ev.text}</p>
+    <div class="opts">${ev.options.map((x, i) => `<button class="opt" data-act="event" data-id="${o.id}" data-i="${i}"><b>${"AB"[i]}</b> ${x.label}</button>`).join("")}</div></div>`;
+}
+function chooseEvent(id, i) {
+  const op = S.ops[id];
+  const q = S.quotes[id];
+  const x = S.opsEvent.ev.options[i];
+  S.opsEvent.choice = i;
+  const notes = [];
+  if (x.cost) { op.extras.push([`${S.opsEvent.ev.name}：${x.label}`, x.cost]); notes.push(`费用 ${yuan(x.cost)}`); }
+  if (x.costPct) { const c = Math.round(q.quote * x.costPct); op.extras.push([`${S.opsEvent.ev.name}：${x.label}`, c]); notes.push(`费用 ${yuan(c)}`); }
+  if (x.delayH) { op.delayH += x.delayH; notes.push(`延误 ${x.delayH} 小时`); }
+  if (x.sat) S.sat = Math.max(0, Math.min(100, S.sat + x.sat));
+  if (x.risk) {
+    if (S.opsEvent.rollSeed < x.risk.p) { op.extras.push(["事件后果：" + x.risk.msg, x.risk.fine]); S.sat = Math.max(0, S.sat + x.risk.sat); notes.push(x.risk.msg); }
+    else notes.push("这次侥幸没出事。");
+  }
+  op.msg = `已处置：${notes.join("；") || "无额外费用"}`; op.msgKind = "warn";
+  op.stage = "deliver";
+  render();
+}
+function deliver(id) {
+  const op = S.ops[id];
+  op.done = true; op.stage = "done";
+  op.msg = "";
+  const signed = S.orders.filter((o) => S.quotes[o.id]?.status === "sign");
+  const next = signed.find((o) => !S.ops[o.id].done && !S.ops[o.id].failed);
+  if (next) S.opsActive = next.id;
+  render();
+}
+
+// ================= 阶段④：结算 =================
+function settle(forced) {
+  const r = S.round;
+  const rows = [];
+  let rev = 0, varCost = 0, fines = 0, cashIn = 0;
+  const pits = [];
+  for (const o of S.orders) {
+    const q = S.quotes[o.id];
+    if (!q || !q.status) continue;
+    if (q.status !== "sign") {
+      if (q.status === "lost") { S.tot.lost++; pits.push({ loss: Math.round(o.cap * 0.25), text: `${o.id}（${o.to}·${o.cargo}）报价 ${yuan(q.quote)}，客户心理价位只有 ${yuan(o.cap)}，丢单。${q.cwIn != null && q.cwIn !== q.cwTrue ? `计费量你算的是 ${q.cwIn} ${q.cwUnit}，正确是 ${q.cwTrue} ${q.cwUnit}。` : "回头核一下计费重量和方案选择。"}` }); }
+      rows.push({ o, q, status: q.status });
+      continue;
+    }
+    const op = S.ops[o.id];
+    const line = q.plan.line;
+    const extras = op.extras.reduce((a, x) => a + x[1], 0);
+    let row = { o, q, status: "sign", cost: q.r.cost, extras, extraLines: op.extras, penalty: 0, revenue: 0, late: false };
+    if (q.cwIn != null) { S.tot.cwTotal++; if (q.cwIn === q.cwTrue) S.tot.cwRight++; }
+    if (op.failed || !op.done) {
+      // 失败或没做完：无收入，赔合同额 20%
+      row.penalty = Math.round(q.quote * LATE_RATE);
+      row.cost = op.failed && line === "AIR" ? AIR.ground : 0;
+      row.status = op.failed ? "failed" : "undone";
+      S.tot.failed++;
+      S.sat = Math.max(0, S.sat - 5);
+      pits.push({ loss: row.penalty + q.quote - q.r.cost, text: `${o.id}（${o.to}·${o.cargo}）${op.failed ? op.failReason : "到点没做完作业，按违约处理"}` });
+    } else {
+      // 时效
+      if (q.r.hours != null) row.late = q.r.hours + op.delayH > o.deadlineH;
+      else row.late = q.r.arrive + Math.ceil(op.delayH / 24) > o.deadlineDay;
+      if (row.late) { row.penalty = Math.round(q.quote * LATE_RATE); S.tot.late++; S.sat = Math.max(0, S.sat - 5); pits.push({ loss: row.penalty, text: `${o.id}（${o.to}·${o.cargo}）超时违约，赔合同额 20%（${yuan(row.penalty)}）。${q.r.late ? "方案本身就赶不上客户时限——报价前要先核时效。" : "在途耽误导致超时。"}` }); }
+      else { S.tot.onTime++; S.sat = Math.min(100, S.sat + 2); }
+      S.tot.delivered++;
+      row.revenue = q.quote;
+      if (q.r.load != null) S.tot.loads.push(q.r.load);
+      S.tot.served.add(LINES[line].cat === "mm" ? "mm" : LINES[line].cat);
+      if (o.pay !== "现结") { row.credit = Math.round(q.quote * CREDIT_RATE); S.receivables.push({ due: r + 2, amt: q.quote, id: o.id }); }
+      else cashIn += q.quote;
+      const gp = q.quote - q.r.cost - extras - row.penalty - (row.credit || 0);
+      const cwWrong = q.cwIn != null && q.cwIn !== q.cwTrue;
+      if (q.costIn < q.r.cost * 0.92 || cwWrong) pits.push({ loss: q.r.cost - q.costIn + (cwWrong ? 2000 : 0), text: `${o.id}（${o.to}·${o.cargo}）变动成本你估 ${yuan(q.costIn)}，实际 ${yuan(q.r.cost)}。${q.cwIn != null && q.cwIn !== q.cwTrue ? `计费量你算 ${q.cwIn} ${q.cwUnit}，正确是 ${q.cwTrue} ${q.cwUnit}${line === "LTL" ? "——泡货要按体积重量（×333 kg/m³）取大" : line === "AIR" ? "——体积重量要÷6000 再和毛重比大" : "——W/M 取重量吨和体积吨之大"}。` : ""}${gp < 0 ? `这单亏了 ${yuan(-gp)}。` : ""}` });
+      else if (gp < 0) pits.push({ loss: -gp, text: `${o.id}（${o.to}·${o.cargo}）报价 ${yuan(q.quote)} 低于实际成本，亏了 ${yuan(-gp)}。` });
+      if (q.r.load != null && q.r.load < 0.6 && line === "FTL" && !o.cold) pits.push({ loss: 300, text: `${o.id}（${o.to}·${o.cargo}）${describePlan(q.plan)} 装载率只有 ${pct(q.r.load)}，大车小用，毛利被吃掉。` });
+    }
+    rev += row.revenue;
+    varCost += row.cost + extras + (row.credit || 0);
+    fines += row.penalty;
+    rows.push(row);
+  }
+  // 合规卡的即时收支、资质费等
+  const other = S.roundExtra.reduce((a, x) => a + x[1], 0);
+  // 延迟后果
+  const due = S.pending.filter((p) => p.due <= r);
+  S.pending = S.pending.filter((p) => p.due > r);
+  const laterLines = [];
+  for (const p of due) applyLater(p, laterLines);
+  const laterFines = laterLines.reduce((a, x) => a + x[1], 0);
+  // 应收账款到期
+  const recv = S.receivables.filter((x) => x.due <= r);
+  S.receivables = S.receivables.filter((x) => x.due > r);
+  const recvIn = recv.reduce((a, x) => a + x.amt, 0);
+  const net = rev - varCost - FIXED_COST - fines - laterFines + other;
+  S.cash += cashIn + recvIn - varCost - FIXED_COST - fines - laterFines + other;
+  let loanNote = "";
+  if (S.cash < 0) {
+    S.cash += LOAN; S.loans += LOAN; S.tot.cashBreak = true; S.sat = Math.max(0, S.sat - 10);
+    loanNote = `现金断裂！自动发放纾困贷款 ${yuan(LOAN)}（客户信誉受损，财务得分减半）。`;
+  }
+  // 产能惩罚：本周返工每 3 次，下周少 1 个作业名额
+  S.capPenalty += Math.floor(S.roundRework / 3);
+  // 对手
+  const rr = makeRng(hashSeed(`${S.cfg.seed}@rv${r}`));
+  for (const rv of S.rivals) {
+    const g = (rr() + rr() + rr() - 1.5) * 2;
+    rv.net += Math.round(rv.mu + rv.drift * r + rv.sd * g * 0.6);
+    rv.hist.push(rv.net);
+  }
+  S.history.push({ round: r, net: netAssets() });
+  pits.sort((a, b) => b.loss - a.loss);
+  S.lastSettle = { rows, rev, varCost, fines, other, otherLines: S.roundExtra, laterLines, laterFines, net, recvIn, loanNote, pit: pits[0]?.text || "", pits, forced };
+  S.logs.push({ round: r, net, policy: S.newPolicy ? S.policy : null, rework: S.roundRework });
+}
+
+function applyLater(p, out) {
+  if (p.kind === "sat") { S.sat = Math.min(100, Math.max(0, S.sat + p.sat)); S.roundNotes.push(p.msg); return; }
+  const L = p.later;
+  const rng = makeRng(hashSeed(`${S.cfg.seed}@later${p.due}${p.id}`));
+  if (L.p != null && rng() >= L.p) { S.roundNotes.push(`${COMPLY_EVENTS[p.id].name}：这次没被查到。但侥幸不是经营策略。`); return; }
+  out.push([L.msg, L.fine]);
+  if (L.satZero) S.sat = 0;
+  if (L.sat) S.sat = Math.max(0, S.sat + L.sat);
+  if (L.suspend) S.suspend += L.suspend;
+}
+
+function renderSettle() {
+  const st = S.lastSettle;
+  const statusText = { sign: "已交付", lost: "丢单", abandon: "放弃", maybe: "未成交", failed: "失败", undone: "未完成", "": "—" };
+  const rows = st.rows.map((x) => {
+    const q = x.q, o = x.o;
+    const gp = x.status === "sign" ? x.revenue - x.cost - x.extras - x.penalty - (x.credit || 0) : x.status === "failed" || x.status === "undone" ? -x.penalty - x.cost : null;
+    const cw = q.cwIn != null ? `${q.cwIn}${q.cwIn === q.cwTrue ? " ✔" : ` ✘（应为 ${q.cwTrue}）`}` : "—";
+    return `<tr class="${x.status}"><td>${o.emoji} ${o.id}<small>${o.to}·${esc(o.cargo)}</small></td><td>${q.plan ? describePlan(q.plan) : "—"}</td><td>${cw}</td>
+      <td>${q.costIn ? yuan(q.costIn) : "—"}${x.cost != null && x.status === "sign" ? `<small>实际 ${yuan(x.cost)}${x.extras ? `＋事件 ${yuan(x.extras)}` : ""}</small>` : ""}</td>
+      <td>${q.quote ? yuan(q.quote) : "—"}<small>心理价位 ${yuan(o.cap)}</small></td>
+      <td>${statusText[x.status] ?? x.status}${x.late ? "，超时" : ""}${x.credit ? "，账期" : ""}</td><td class="${gp < 0 ? "neg" : ""}">${gp == null ? "—" : yuan(gp)}</td></tr>`;
+  }).join("");
+  const ledger = [
+    ["本周收入", st.rev, "成交并交付的合同额"],
+    ["变动成本", -st.varCost, "运费、装卸、单证、事件费用、账期资金占用"],
+    ["固定成本", -FIXED_COST, "车辆、场地、人工"],
+    ["罚金", -(st.fines + st.laterFines), "违约、超时、违规"],
+    ...(st.other ? [["其他收支", st.other, st.otherLines.map((x) => x[0]).join("；")]] : []),
+    ["本周净利", st.net, st.net < 0 ? "负值即消耗自有资金" : ""],
+  ];
+  const next = S.round < S.cfg.rounds;
+  return `<div class="bar"><h2>第 ${S.round} 周结算复盘</h2><button class="btn" data-act="${next ? "nextRound" : "finish"}">${next ? "进入下一周 →" : "查看最终成绩 →"}</button></div>
+    ${st.forced ? `<div class="alert warn">⏰ 硬计时到点，未完成的按弃单／违约处理。</div>` : ""}
+    ${st.pit ? `<div class="pit"><b>🕳️ 本周最大的一个坑</b><p>${esc(st.pit)}</p></div>` : `<div class="pit good"><b>👍 本周没有明显的坑</b></div>`}
+    ${st.laterLines.map((x) => `<div class="alert bad">⏳ 延迟后果显形：${esc(x[0])}</div>`).join("")}
+    ${S.roundNotes.map((x) => `<div class="alert warn">${esc(x)}</div>`).join("")}
+    ${st.loanNote ? `<div class="alert bad">${st.loanNote}</div>` : ""}
+    <div class="grid2">
+      <div class="card"><h4>结算表</h4><table class="ledger">${ledger.map(([k, v, d]) => `<tr><td>${k}</td><td class="num ${v < 0 ? "neg" : ""}">${v >= 0 && k !== "本周收入" ? "＋" : ""}${yuan(v)}</td><td class="muted">${esc(d)}</td></tr>`).join("")}
+        <tr class="total"><td>期末净资产</td><td class="num">${wan(netAssets())}</td><td class="muted">起始 20 万${S.receivables.length ? `，含应收 ${yuan(S.receivables.reduce((a, x) => a + x.amt, 0))}` : ""}${S.loans ? `，扣贷款 ${yuan(S.loans)}` : ""}</td></tr></table>
+        ${st.recvIn ? `<p class="muted">本周收回账期款 ${yuan(st.recvIn)}。</p>` : ""}</div>
+      <div class="card"><h4>排行</h4>${[{ name: S.cfg.company, net: netAssets(), me: true }, ...S.rivals].sort((a, b) => b.net - a.net).map((x, i) => `<div class="row ${x.me ? "me" : ""}"><span>${i + 1}. ${esc(x.name)}</span><b>${wan(x.net)}</b></div>`).join("")}
+        ${S.capPenalty ? `<p class="alert warn">本周返工 ${S.roundRework} 次：下周作业名额 −${S.capPenalty}。</p>` : ""}
+        ${S.suspend ? `<p class="alert bad">下周停业整顿。</p>` : ""}</div>
+    </div>
+    <div class="card"><h4>逐单复盘</h4><div class="tw"><table class="review"><tr><th>订单</th><th>方案</th><th>计费量</th><th>变动成本（你估／实际）</th><th>报价／心理价位</th><th>结果</th><th>单票毛利</th></tr>${rows || `<tr><td colspan="7" class="muted">本周没有报价。</td></tr>`}</table></div></div>
+    ${S.cfg.mode === "B" ? `<p class="muted">组长报一句：“本周我们亏在哪？” 下周岗位轮换：${ROLES.map((x) => `${x.name}·${esc(roleOf(x.id, S.round + 1))}`).join("，")}</p>` : ""}`;
+}
+
+// ================= 终局 =================
+function finish() {
+  // 事后清算：没来得及显形的延迟后果
+  const lines = [];
+  for (const p of S.pending) applyLater(p, lines);
+  S.pending = [];
+  const fine = lines.reduce((a, x) => a + x[1], 0);
+  S.cash -= fine;
+  S.finalLater = lines;
+  const catsAvail = new Set(ALL_LINES.filter((l) => openLines().includes(l)).map((l) => LINES[l].cat)).size;
+  S.score = scoreGame({
+    rounds: S.cfg.rounds, netAssets: netAssets(), cashBreak: S.tot.cashBreak, rework: S.tot.rework, lost: S.tot.lost,
+    late: S.tot.late, failed: S.tot.failed, violations: S.tot.violations, dgMiss: S.tot.dgMiss, catsServed: S.tot.served.size, catsAvail,
+  });
+  S.phase = "end";
+  clearInterval(timerHandle);
+  S.timerEnd = 0;
+  try {
+    parent.postMessage({ type: "tp:score", score: S.score.total, max: 100, detail: { ...S.score, net: Math.round(netAssets()), rounds: S.cfg.rounds, mode: S.cfg.mode, seed: S.cfg.seed } }, "*");
+    parent.postMessage({ type: "tp:complete" }, "*");
+  } catch { /* 独立打开时没有父页面 */ }
+  render();
+}
+
+function renderEnd() {
+  const s = S.score, t = S.tot;
+  const rank = [{ name: S.cfg.company, net: netAssets(), me: true }, ...S.rivals].sort((a, b) => b.net - a.net);
+  const avgLoad = t.loads.length ? t.loads.reduce((a, x) => a + x, 0) / t.loads.length : null;
+  const dims = [
+    ["财务", s.fin, 35, `净资产 ${wan(netAssets())}（起始 20 万），周均净利 ${yuan((netAssets() - START_CASH) / S.cfg.rounds)}${t.cashBreak ? "；现金断裂过，该项减半" : ""}`],
+    ["运营", s.ops, 25, `准时交付 ${t.onTime}/${t.delivered}，单证一次通过 ${t.docFirst}/${t.docTotal}，返工 ${t.rework} 次，丢单 ${t.lost}，超时 ${t.late}，失败 ${t.failed}${avgLoad != null ? `，平均装载率 ${pct(avgLoad)}` : ""}`],
+    ["合规", s.comp, 20, t.violations.length ? `违规：${t.violations.join("、")}${t.violations.some((v) => v === "倒签提单" || v === "危品瞒报") ? "（倒签、瞒报一票否决）" : ""}` : t.dgMiss ? `危品漏判 ${t.dgMiss} 次` : "无违规"],
+    ["成长", s.grow, 20, `覆盖业务：${[...t.served].map((c) => CATS[c].name).join("、") || "无"}`],
+  ];
+  const team = S.cfg.mode === "B" && S.cfg.members.length ? `<div class="card"><h4>团队赛个人成绩（团队 70%＋互评 20%＋岗位 10%）</h4>
+    <p class="muted">互评：每人给同伴打四项各 1 分（岗位动作完成、主动补位、算价准确、记账清楚），去掉最高最低取平均折算成 0–20；岗位：教师抽查主岗动作，0–10。</p>
+    <table class="review"><tr><th>成员</th><th>团队分×70%</th><th>互评（0–20）</th><th>岗位（0–10）</th><th>个人成绩</th></tr>
+    ${S.cfg.members.map((m, i) => `<tr><td>${esc(m)}</td><td>${(s.total * 0.7).toFixed(1)}</td><td><input type="number" min="0" max="20" class="pe" data-i="${i}" data-k="peer" value="16"></td><td><input type="number" min="0" max="10" class="pe" data-i="${i}" data-k="post" value="8"></td><td id="ind-${i}">${(s.total * 0.7 + 24).toFixed(1)}</td></tr>`).join("")}</table></div>` : "";
+  return `<div class="end">
+    <div class="hero"><div class="grade g${s.grade}">${s.grade}</div><div><h1>${esc(S.cfg.company)}</h1><p>${S.cfg.rounds} 周经营结束 · ${S.cfg.mode === "A" ? "方案A 单人独资" : "方案B 团队分工"} · 局号 ${esc(S.cfg.seed)}</p><p class="big">${s.total} <small>/ 100 分</small></p></div></div>
+    ${S.finalLater.map((x) => `<div class="alert bad">⏳ 事后清算：${esc(x[0])}</div>`).join("")}
+    <div class="grid2">
+      <div class="card"><h4>四维评分</h4>${dims.map(([k, v, m, d]) => `<div class="dim"><div class="row"><span>${k}</span><b>${v} / ${m}</b></div><div class="meter"><i style="width:${(v / m) * 100}%"></i></div><small class="muted">${esc(d)}</small></div>`).join("")}</div>
+      <div class="card"><h4>最终排行（净资产）</h4>${rank.map((x, i) => `<div class="row ${x.me ? "me" : ""}"><span>${i + 1}. ${esc(x.name)}</span><b>${wan(x.net)}</b></div>`).join("")}${sparkline()}
+        <p class="muted">等级线：85 分及以上 A，70—84 B，55—69 C，55 以下 D。总分相同看净资产，再相同看准时交付率。</p>
+        ${t.cwTotal ? `<p class="muted">计费量一次算对 ${t.cwRight}/${t.cwTotal}。</p>` : ""}</div>
+    </div>
+    ${team}
+    <div class="card"><h4>每周净利</h4>${weekBars()}</div>
+    <div class="center"><button class="btn" data-act="restart">再开一局</button></div></div>`;
+}
+
+function weekBars() {
+  const max = Math.max(1000, ...S.logs.map((l) => Math.abs(l.net)));
+  return `<div class="weeks">${S.logs.map((l) => {
+    const h = Math.round((Math.abs(l.net) / max) * 60);
+    return `<div class="wk"><div class="up">${l.net >= 0 ? `<i style="height:${h}px"></i>` : ""}</div><div class="dn">${l.net < 0 ? `<i style="height:${h}px"></i>` : ""}</div><small>第${l.round}周</small><small class="${l.net < 0 ? "neg" : ""}">${(l.net / 1000).toFixed(1)}k</small></div>`;
+  }).join("")}</div>`;
+}
+
+// ================= 开局页 =================
+function renderSetup() {
+  const f = setup;
+  return `<div class="setup">
+    <div class="hero2"><div class="big">🚛🚢✈️🚆</div><h1>运输企业经营沙盘</h1><p>广西—东盟运输走廊 · 从南宁两台车、一个档口起步，经营一个季度</p></div>
+    <div class="card"><h4>一个世界，一套机制，五个可插拔模块</h4>
+      <p>每周四个阶段：<b>① 市场开盘</b>（看订单、抽事件卡）→ <b>② 报价投标</b>（自己算计费重量和成本，客户只回“签了／再看看／太贵了”）→ <b>③ 作业执行</b>（按顺序走工序链、排单证，点错就被退回）→ <b>④ 结算复盘</b>（算净利、看排名、点出本周最大的坑）。</p></div>
+    <div class="card form">
+      <div class="fi"><label>分组方案</label><div class="radios">
+        <label class="radio ${f.mode === "A" ? "on" : ""}"><input type="radio" name="mode" value="A" data-s="mode" ${f.mode === "A" ? "checked" : ""}> 方案A 单人独资（一人一司）</label>
+        <label class="radio ${f.mode === "B" ? "on" : ""}"><input type="radio" name="mode" value="B" data-s="mode" ${f.mode === "B" ? "checked" : ""}> 方案B 团队分工（4—6 人／组，五岗轮换）</label></div>
+        <small class="muted">${f.mode === "A" ? "一个人走完总经理、商务、调度、操作、财务五个岗位；单证只填关键环节。建议体验局 3 周。" : "组内五个岗位每周轮换；单证全字段（含签发人、持单人）。建议半场局 6 周起，标准局 12 周。"}</small></div>
+      <div class="fi"><label>${f.mode === "A" ? "公司名称" : "公司（小组）名称"}</label><input data-s="company" value="${esc(f.company)}" placeholder="${f.mode === "A" ? "例如：张三物流" : "例如：第一组 · 桂海运通"}" maxlength="16"></div>
+      ${f.mode === "B" ? `<div class="fi"><label>组员姓名（4—6 人，用空格或逗号隔开）</label><input data-s="members" value="${esc(f.members)}" placeholder="张三 李四 王五 赵六"></div>` : ""}
+      <div class="fi"><label>局制</label><div class="radios">${[[3, "体验局 3 周"], [6, "半场局 6 周"], [12, "标准局 12 周"]].map(([n, t]) => `<label class="radio ${+f.rounds === n ? "on" : ""}"><input type="radio" name="rounds" value="${n}" data-s="rounds" ${+f.rounds === n ? "checked" : ""}> ${t}</label>`).join("")}</div></div>
+      <div class="fi"><label>业务模块</label><select data-s="scope">${Object.entries(SCOPES).map(([k, v]) => `<option value="${k}" ${f.scope === k ? "selected" : ""}>${v.name}</option>`).join("")}</select>
+        <small class="muted">讲完哪一章开哪个模块；“按进度解锁”按 1/4 进度依次解锁海运、空铁、多式联运，海运和空运要先花钱考资质。</small></div>
+      <div class="fi"><label>局号（全班填同一个数，订单和事件就一模一样，方便排名）</label><input data-s="seed" value="${esc(f.seed)}" maxlength="12"></div>
+      <div class="fi"><label>回合计时</label><select data-s="timer"><option value="off" ${f.timer === "off" ? "selected" : ""}>不计时</option><option value="soft" ${f.timer === "soft" ? "selected" : ""}>显示倒计时（到点只提醒）</option><option value="hard" ${f.timer === "hard" ? "selected" : ""}>硬计时（到点停笔，没算完按弃单处理）</option></select>
+        <small class="muted">${f.mode === "A" ? "单人局每周 12 分钟：开盘 2、报价＋调度 6、作业 3、结算 1。" : "团队局每周 18 分钟：开盘 3、报价 5、作业 7、结算 3。"}</small></div>
+      <div class="fi"><label>单证深度</label><select data-s="docDepth"><option value="auto" ${f.docDepth === "auto" ? "selected" : ""}>随分组方案（A 只排单证，B 加填签发人和持单人）</option><option value="key" ${f.docDepth === "key" ? "selected" : ""}>只排单证顺序</option><option value="full" ${f.docDepth === "full" ? "selected" : ""}>全字段（含签发人、持单人）</option></select></div>
+      <label class="cbx"><input type="checkbox" data-s="teacher" ${f.teacher ? "checked" : ""}> 教师演示模式（订单卡显示底价、客户上限和最优方案；学生不要勾）</label>
+      <div class="center"><button class="btn big" data-act="start">开始经营 →</button></div>
+    </div></div>`;
+}
+
+// ================= 弹窗 =================
+function modal(kind) {
+  let html = "";
+  if (kind === "card") html = quickCard();
+  if (kind === "map") html = `<h3>广西—东盟运输走廊</h3>${mapSvg()}`;
+  if (kind === "rules") html = rulesText();
+  if (kind === "board") html = boardTable();
+  $("#modal").innerHTML = `<div class="mbox"><button class="mx" data-act="closeModal">✕</button>${html}</div>`;
+  $("#modal").classList.add("show");
+}
+function quickCard() {
+  const v = Object.values(VEHICLES).map((x) => `<tr><td>${x.name}</td><td>${x.t} t／${x.m3} m³</td><td>${x.cold ? `日租 ${x.dayRent}＋来回油费 2×(${x.coldBase}＋${x.coldKm}×km)` : `${x.base}＋${x.km}×km${x.rent ? `，租金 ${x.rent}` : ""}${x.own ? `（每周 ${x.trips} 趟）` : ""}`}</td></tr>`).join("");
+  return `<h3>📇 计费速查卡 <small>可以查规则，但答案要自己算</small></h3>
+  <table class="review"><tr><th>方式</th><th>计费单位</th><th>计费重量规则</th><th>进整</th><th>本局费率</th></tr>
+  <tr><td>公路整车</td><td>元/车·趟</td><td>按车辆标记载重计费，不论实载多少</td><td>按趟</td><td>见下方车型表；跨境另加报关 ${BORDER_FEE}</td></tr>
+  <tr><td>公路零担</td><td>元/吨公里</td><td>毛重与体积重量取大，体积重量＝体积×333 kg/m³；≥3 t 或 ≥12 m³ 须走整车</td><td>0.5 t 进位</td><td>${LTL_RATE} 元/吨公里＋装卸单证 ${LTL_HANDLING}</td></tr>
+  <tr><td>海运整箱</td><td>元/箱</td><td>按箱型包箱费率</td><td>按箱</td><td>胡志明 20GP ${SEA.HCM.fcl["20GP"]}／40GP ${SEA.HCM.fcl["40GP"]}／40HQ ${SEA.HCM.fcl["40HQ"]}；新加坡 ${SEA.SIN.fcl["20GP"]}／${SEA.SIN.fcl["40GP"]}／${SEA.SIN.fcl["40HQ"]}；港杂每箱 ${PORT_FEE}</td></tr>
+  <tr><td>海运拼箱</td><td>运费吨 W/M</td><td>重量吨与体积吨取大，1 m³＝1 运费吨</td><td>0.5 运费吨</td><td>胡志明 ${SEA.HCM.lcl}、新加坡 ${SEA.SIN.lcl} 元/运费吨＋CFS ${CFS_FEE}</td></tr>
+  <tr><td>空运</td><td>元/kg</td><td>毛重与体积重量取大，体积重量＝长×宽×高(cm)÷6000</td><td>0.5 kg 进位</td><td>运费 ${AIR.rate}＋燃油 ${AIR.fuel} 元/kg（都按计费重量）＋地面 ${AIR.ground}；危品鉴定包装 ${AIR.dg}</td></tr>
+  <tr><td>铁路</td><td>元/箱</td><td>按箱、按标重计费</td><td>按箱</td><td>成都—北部湾港 20GP ${RAIL["20GP"]}／40GP ${RAIL["40GP"]}／40HQ ${RAIL["40HQ"]}＋装卸每箱 ${RAIL.handling}；2 天</td></tr>
+  <tr><td>多式联运</td><td>单一费率</td><td>各区段分别计费后合并，一票到底</td><td>—</td><td>北部湾港中转衔接每箱 ${MM.transfer}；集卡段 20GP ${MM.roadPerBox["20GP"]}／40GP ${MM.roadPerBox["40GP"]}／40HQ ${MM.roadPerBox["40HQ"]}；全程空运 ${MM.airRate} 元/kg＋${MM.airGround}</td></tr></table>
+  <h4>车型</h4><table class="review"><tr><th>车型</th><th>载重／容积</th><th>趟成本（元）</th></tr>${v}</table>
+  <h4>集装箱</h4><p>${Object.entries(BOXES).map(([k, b]) => `${k}：${b.m3} m³／${b.t} t`).join("；")}</p>
+  <h4>线路</h4><p>南宁—广州 600 km（整车 24 h、零担 48 h）；南宁—北部湾港 120 km（整车 4 h、零担 24 h）；南宁—河内 400 km（行驶 8 h＋通关 12 h）；北部湾港—胡志明 3 天一班、航程 3 天；北部湾港—新加坡 5 天一班、航程 5 天；南宁—曼谷 空运含地面 6 h；成都—北部湾港 铁路 2 天；截港日＝开船前一天。</p>
+  <h4>其他</h4><p>超时违约赔合同额 20%；月结 30 天的单两周后回款，另计资金占用 1.5%；每周固定成本 ${yuan(FIXED_COST)}。</p>`;
+}
+function mapSvg() {
+  const edges = [["南宁", "广州", "#2f6fed", "公路 600 km"], ["南宁", "北部湾港", "#2f6fed", "公路 120 km"], ["南宁", "河内", "#2f6fed", "公路·友谊关"], ["北部湾港", "胡志明", "#0891b2", "海运 3 天"], ["北部湾港", "新加坡", "#0891b2", "海运 5 天"], ["南宁", "曼谷", "#d97706", "空运"], ["成都", "北部湾港", "#7c3aed", "铁路 2 天"]];
+  const e = edges.map(([a, b, c, t]) => { const A = NODES[a], B = NODES[b]; return `<line x1="${A.x}" y1="${A.y}" x2="${B.x}" y2="${B.y}" stroke="${c}" stroke-width="3" ${c === "#d97706" ? 'stroke-dasharray="6 5"' : ""}/><text x="${(A.x + B.x) / 2 + 6}" y="${(A.y + B.y) / 2}" class="el">${t}</text>`; }).join("");
+  const n = Object.entries(NODES).map(([k, v]) => `<g><circle cx="${v.x}" cy="${v.y}" r="${k === "南宁" ? 9 : 6}" fill="${k === "南宁" ? "#dc2626" : "#0f172a"}"/><text x="${v.x + 10}" y="${v.y - 8}" class="nl">${k}</text><text x="${v.x + 10}" y="${v.y + 6}" class="nr">${v.role}</text></g>`).join("");
+  return `<svg class="map" viewBox="0 0 600 640"><rect x="0" y="0" width="600" height="640" rx="14" fill="#eef6ff"/>${e}${n}
+    <g transform="translate(40,560)"><text class="nr" y="0">图例</text><line x1="0" y1="14" x2="30" y2="14" stroke="#2f6fed" stroke-width="3"/><text x="36" y="18" class="nr">公路</text><line x1="0" y1="30" x2="30" y2="30" stroke="#0891b2" stroke-width="3"/><text x="36" y="34" class="nr">海运</text><line x1="0" y1="46" x2="30" y2="46" stroke="#7c3aed" stroke-width="3"/><text x="36" y="50" class="nr">铁路</text><line x1="100" y1="14" x2="130" y2="14" stroke="#d97706" stroke-width="3" stroke-dasharray="6 5"/><text x="136" y="18" class="nr">空运</text></g></svg>`;
+}
+function rulesText() {
+  return `<h3>📘 规则要点</h3>
+  <ol class="rules">
+    <li><b>起步</b>：起始资金 20 万元，自有 4.2 m 厢车（每周 4 趟）、9.6 m 厢车（每周 3 趟）各一台，档口 200 m²，调度与操作 2 人——<b>每周最多处理 5 单</b>。每周固定成本 1.2 万元。冷藏车、6.8 m、13 m 车只能外租。</li>
+    <li><b>报价三步</b>：先算计费重量（不是毛重）→ 套运价公式算运费 → 加装卸、单证、保险得变动成本，再加目标毛利形成报价。客户不判对错，只回“签了／再看看（可改一次价）／太贵了”。</li>
+    <li><b>作业流水线</b>：每票货按顺序点工序卡，顺序颠倒、用了别的业务线的卡，都会被具体的理由退回。单证要按业务顺序排进流水线。<b>每周返工每满 3 次，下周少 1 个作业名额。</b></li>
+    <li><b>时效</b>：方案赶不上客户时限、在途耽误导致超时，赔合同额 20%。海运截港日＝开船前一天，货备好晚于截港日就赶不上那班船。</li>
+    <li><b>资质</b>：海运（含多式联运）要先取得货代备案和无船承运人资格，空运要取得航空销售代理资格——花钱，且下周才生效。</li>
+    <li><b>铁路计划</b>：提报月计划后 4 周内请求车批复率 90%；临时请求只有 35%，批不下来货要等一周。</li>
+    <li><b>事件卡</b>：每周一张。政策与市场卡每三周一张，全场同时生效；作业类考现场处置；合规类三选一，<b>后果可能几周后才显形</b>。</li>
+    <li><b>评分（100 分）</b>：财务 35（净资产增长、现金是否断裂）、运营 25（返工 −2、丢单 −4、超时／失败 −3）、合规 20（倒签、瞒报一票否决）、成长 20（业务线覆盖）。</li>
+    <li>现金为负时自动发放 5 万元纾困贷款，信誉受损，财务分减半——但让你继续玩下去。</li>
+  </ol>`;
+}
+function boardTable() {
+  const rows = S.orders.map((o) => `<tr><td>${o.emoji} ${o.id}</td><td>${o.from}→${o.to} ${esc(o.cargo)}</td><td>${o.pieces} 件 ${o.kg} kg ${o.m3} m³</td><td>${describePlan(o.basePlan)}</td><td>${o.base ?? "—"}</td><td>${o.cap ?? "—"}</td></tr>`).join("");
+  return `<h3>🧑‍🏫 市场大盘表（第 ${S.round} 周）</h3><p class="muted">只给教师看：底价＝满足时限的最低变动成本；上限＝客户心理价位（底价×1.25—1.45，部分薄利单更低）。</p>
+    <table class="review"><tr><th>单号</th><th>货物</th><th>规格</th><th>最优方案</th><th>底价</th><th>上限</th></tr>${rows}</table>`;
+}
+
+let askYes = null;
+function ask(msg, yes) {
+  askYes = yes;
+  $("#modal").innerHTML = `<div class="mbox askbox" style="max-width:460px"><p>${msg}</p><div class="actions"><button class="btn ghost" data-act="closeModal">取消</button><button class="btn" data-act="askYes">确定</button></div></div>`;
+  $("#modal").classList.add("show");
+}
+
+// ================= 阶段切换 =================
+function goQuote(forced) {
+  if (S.comply && !S.comply.choice) {
+    if (!forced) return toast("先处理客户来电", "bad");
+    chooseComply("A");
+  }
+  S.phase = "quote";
+  startTimer();
+  render();
+}
+function goOps(forced) {
+  const list = S.orders.filter((o) => S.selected.has(o.id));
+  const open = list.filter((o) => !S.quotes[o.id] || !["sign", "lost", "abandon"].includes(S.quotes[o.id].status));
+  if (open.length && !forced) return ask(`还有 ${open.length} 单没报完，按放弃处理？`, () => goOps(true));
+  for (const o of open) S.quotes[o.id] = { ...(S.quotes[o.id] || {}), status: "abandon" };
+  setupOps();
+  S.phase = "ops";
+  startTimer();
+  render();
+}
+function goSettle(forced) {
+  const signed = S.orders.filter((o) => S.quotes[o.id]?.status === "sign");
+  const undone = signed.filter((o) => !S.ops[o.id].done && !S.ops[o.id].failed);
+  if (undone.length && !forced) return ask(`还有 ${undone.length} 票货没做完作业，结算时按违约（赔合同额 20%）处理。确定？`, () => goSettle(true));
+  settle(forced);
+  S.phase = "settle";
+  startTimer();
+  render();
+}
+function chooseComply(k) {
+  const c = COMPLY_EVENTS[S.comply.id];
+  const o = c.options.find((x) => x.key === k);
+  const deal = COMPLY_DEAL[S.comply.id];
+  S.comply.choice = k;
+  if (o.sat) S.sat = Math.max(0, Math.min(100, S.sat + o.sat));
+  if (o.capLoss) S.capacity = Math.max(0, S.capacity - o.capLoss);
+  if (o.gain) S.roundExtra.push([`${c.name}：${o.label}`, o.gain]);
+  if (deal && k !== deal.decline) S.roundExtra.push([`${c.name}这单的毛利`, deal.rev - deal.cost - (o.cost || 0)]);
+  if (o.later) {
+    S.pending.push({ id: S.comply.id, due: S.round + o.later.after, later: o.later });
+    S.tot.violations.push(o.later.violation);
+  }
+  if (o.afterSat) S.pending.push({ kind: "sat", due: S.round + 1, sat: o.afterSat, msg: `${c.name}：${o.after}` });
+  // 本周已圈的单超过名额时，去掉多出来的
+  while (S.selected.size > S.capacity) S.selected.delete([...S.selected].pop());
+  render();
+}
+
+// ================= 事件 =================
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-act]");
+  if (!t) {
+    if (e.target.id === "modal") $("#modal").classList.remove("show");
+    return;
+  }
+  const act = t.dataset.act, id = t.dataset.id;
+  switch (act) {
+    case "start": {
+      if (setup.mode === "B") {
+        const n = setup.members.split(/[\s,，、]+/).filter(Boolean).length;
+        if (n && (n < 2 || n > 6)) return toast("组员 2—6 人（建议 4—6 人）", "bad");
+      }
+      newGame(setup);
+      break;
+    }
+    case "pick": {
+      if (S.selected.has(id)) S.selected.delete(id);
+      else if (S.selected.size >= S.capacity) toast(`本周最多接 ${S.capacity} 单——接了不划算的单，就占掉了能赚钱的单`, "bad");
+      else S.selected.add(id);
+      render();
+      break;
+    }
+    case "qual": {
+      const q = t.dataset.q;
+      ask(`花 ${yuan(QUALS[q].cost)} 考取${QUALS[q].name}？下周生效。`, () => {
+        S.qualReady[q] = S.round + 1;
+        S.roundExtra.push([`考取${QUALS[q].name}`, -QUALS[q].cost]);
+        toast("📜 已报名，下周生效");
+        render();
+      });
+      break;
+    }
+    case "railplan":
+      S.railPlan = { from: S.round + 1, to: S.round + 4 };
+      toast("🗓️ 月计划已提报，下周起生效");
+      render();
+      break;
+    case "comply": chooseComply(t.dataset.k); break;
+    case "goQuote": goQuote(false); break;
+    case "goOps": goOps(false); break;
+    case "goSettle": goSettle(false); break;
+    case "submitQuote": submitQuote(id); break;
+    case "abandon": S.quotes[id] = { ...(S.quotes[id] || {}), status: "abandon" }; render(); break;
+    case "opsTab": S.opsActive = id; render(); break;
+    case "step": clickStep(id, t.dataset.s); break;
+    case "dg": decideDg(id, t.dataset.v === "1"); break;
+    case "adddoc": S.ops[id].docs.push(t.dataset.d); render(); break;
+    case "undoc": { const op = S.ops[id]; op.docs = op.docs.filter((d) => d !== t.dataset.d); render(); break; }
+    case "checkDocs": checkDocs(id); break;
+    case "event": chooseEvent(id, +t.dataset.i); break;
+    case "deliver": deliver(id); break;
+    case "nextRound": startRound(); window.scrollTo(0, 0); break;
+    case "finish": finish(); window.scrollTo(0, 0); break;
+    case "restart": ask("重新开一局？本局成绩已上报。", () => { S = null; clearInterval(timerHandle); render(); }); break;
+    case "askYes": { $("#modal").classList.remove("show"); const f = askYes; askYes = null; if (f) f(); break; }
+    case "modal": modal(t.dataset.m); break;
+    case "closeModal": $("#modal").classList.remove("show"); break;
+  }
+});
+
+function onField(e) {
+  const t = e.target;
+  if (t.dataset.s) {
+    const k = t.dataset.s;
+    setup[k] = t.type === "checkbox" ? t.checked : t.value;
+    if (e.type === "change" && (k === "mode" || k === "rounds" || k === "timer")) {
+      if (k === "mode") setup.rounds = setup.mode === "A" ? 3 : 6;
+      render();
+    }
+    return;
+  }
+  if (t.classList.contains("pe")) {
+    const i = t.dataset.i;
+    const row = t.closest("tr");
+    const peer = Math.max(0, Math.min(20, +row.querySelector('[data-k="peer"]').value || 0));
+    const post = Math.max(0, Math.min(10, +row.querySelector('[data-k="post"]').value || 0));
+    $(`#ind-${i}`).textContent = (S.score.total * 0.7 + peer + post).toFixed(1);
+    return;
+  }
+  const id = t.dataset.id, f = t.dataset.f;
+  if (!id || !f) return;
+  if (f === "issuer" || f === "holder") {
+    const op = S.ops[id];
+    op.parties[t.dataset.d] = { ...(op.parties[t.dataset.d] || {}), [f]: t.value };
+    return;
+  }
+  const fm = S.forms[id];
+  if (!fm) return;
+  if (f === "box") fm.boxes[t.dataset.k] = +t.value;
+  else fm[f] = t.value;
+  if (["cw", "cost", "quote"].includes(f)) {
+    const el = $(`#mg-${id}`);
+    if (el) el.textContent = marginText(fm);
+    return;
+  }
+  if (e.type === "change") {
+    if (f === "line") { fm.cw = ""; }
+    render();
+  }
+}
+document.addEventListener("input", onField);
+document.addEventListener("change", onField);
+
+// 调试与自动化测试用：只读当前状态
+window.__sandtable = {
+  state: () => S,
+  cw: (id) => { const o = S.orders.find((x) => x.id === id); const c = o.basePlan && chargeableFor(o, o.basePlan); return c ? c.v : null; },
+};
+render();
