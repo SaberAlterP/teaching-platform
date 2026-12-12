@@ -68,6 +68,19 @@ describe("沙盘计费", () => {
   });
 });
 
+describe("简单模式", () => {
+  it("每周 6 张单，客户心理价位比标准模式宽松", () => {
+    const args = { seed: "7", round: 3, env: {}, openLines: ["FTL", "LTL"] };
+    const std = E.generateOrders(args), easy = E.generateOrders({ ...args, easy: true });
+    expect(easy.length).toBe(6);
+    for (const o of easy) {
+      const s = std.find((x: { id: string }) => x.id === o.id);
+      expect(o.base).toBe(s.base);
+      expect(o.cap).toBeGreaterThanOrEqual(Math.round(o.base * 1.4));
+    }
+  });
+});
+
 describe("沙盘评分", () => {
   const base = { rounds: 6, netAssets: 212000, cashBreak: false, rework: 0, lost: 0, late: 0, failed: 0, violations: [] as string[], dgMiss: 0, catsServed: 2, catsAvail: 2 };
   it("周均净利 +2000 元、零差错、无违规拿满分", () => {

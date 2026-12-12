@@ -6,7 +6,7 @@ import {
 } from "./data.js";
 import {
   makeRng, hashSeed, planCost, describePlan, chargeableFor, customerReaction, generateOrders,
-  scoreGame, sailings, cutoff,
+  scoreGame, sailings, cutoff, roadMult, orderT,
 } from "./engine.js";
 import { createWorld } from "./world3d.js";
 
@@ -42,7 +42,8 @@ let S = null; // 整局状态
 let toastTimer = 0;
 
 // ================= 开局 =================
-const setupDefaults = { mode: "A", rounds: 3, scope: "road", seed: "1", company: "", members: "", timer: "soft", teacher: false, docDepth: "auto" };
+const setupDefaults = { level: "easy", guide: true, mode: "A", rounds: 3, scope: "road", seed: "1", company: "", members: "", timer: "off", teacher: false, docDepth: "auto" };
+const easy = () => S?.cfg.level === "easy";
 let setup = { ...setupDefaults };
 
 function newGame(cfg) {
@@ -58,6 +59,7 @@ function newGame(cfg) {
     rivals: RIVALS.map((r) => ({ ...r, net: START_CASH, hist: [START_CASH] })),
     tot: { rework: 0, lost: 0, late: 0, failed: 0, delivered: 0, onTime: 0, violations: [], dgMiss: 0, served: new Set(), loads: [], docFirst: 0, docTotal: 0, cashBreak: false, cwRight: 0, cwTotal: 0 },
     logs: [],
+    coached: new Set(),
   };
   if (world) world.setCompany(S.cfg.company);
   const single = !SCOPES[cfg.scope].lines || SCOPES[cfg.scope].needQual ? false : true;
@@ -142,7 +144,7 @@ function startRound() {
   // 订单：政策刚出的那一周，客户心理价位还按旧行情（所以上周的报价这周就变薄了）
   const capEnv = { policy: S.newPolicy ? S.prevPolicy : S.policy };
   const sample = r === 1 && openLines(1).includes("FTL");
-  S.orders = generateOrders({ seed: S.cfg.seed, round: r, env: { policy: S.policy, capEnv }, openLines: openLines(), teaserLines: teaserLines(), sat: S.sat, sample });
+  S.orders = generateOrders({ seed: S.cfg.seed, round: r, env: { policy: S.policy, capEnv }, openLines: openLines(), teaserLines: teaserLines(), sat: S.sat, sample, easy: easy() });
   S.selected = new Set();
   S.quotes = {};
   S.forms = {};
@@ -151,7 +153,7 @@ function startRound() {
   S.roundExtra = []; // 本回合其他收支 [label, amount]
   S.roundNotes = [];
   // 产能
-  S.capacity = S.suspend > 0 ? 0 : Math.max(2, OPS_CAPACITY - S.capPenalty);
+  S.capacity = S.suspend > 0 ? 0 : Math.max(2, (easy() ? 3 : OPS_CAPACITY) - S.capPenalty);
   S.suspendedNow = S.suspend > 0;
   if (S.suspend > 0) S.suspend -= 1;
   S.capPenalty = 0;
@@ -169,6 +171,7 @@ function startRound() {
     world.view("home");
   }
   const pol = S.newPolicy ? POLICIES[S.policy] : null;
+  setTimeout(() => coach("open"), 1600);
   splash(`<small>${esc(S.cfg.company)}</small><b>第 ${r} 周</b>${S.suspendedNow ? "<p>⛔ 停业整顿</p>" : pol ? `<p>${pol.icon} 政策与市场卡：${pol.name}</p>` : `<p>${S.orders.length} 位客户来询价</p>`}`);
 }
 
@@ -226,6 +229,7 @@ function render() {
     else if (S.phase === "quote") body = renderQuote();
     else if (S.phase === "ops") body = renderOps();
     else if (S.phase === "settle") body = renderSettle();
+    if (S.cfg.guide) body = `<div class="guide"><b>👉 现在要做</b><p>${guideText()}</p></div>` + body;
     app.innerHTML = renderTop() + `<div class="dock">${body}</div><aside>${renderSide()}</aside>
       <button class="btn peek" data-act="togglePanel">${panelHidden ? "📋 打开经营面板" : "🗺️ 收起面板看沙盘"}</button>`;
     tick();
@@ -298,7 +302,7 @@ function renderTop() {
     return `<div class="ph ${i === cur ? "cur" : i < cur ? "done" : ""}"><b>${i + 1}</b>${p.name}${who ? `<small>${ROLES.find((r) => r.id === p.role).name}·${esc(who)}</small>` : ""}</div>`;
   }).join("");
   return `<header class="top">
-    <div class="brand"><span class="logo">🚛</span><div><b>${esc(S.cfg.company)}</b><small>${S.cfg.mode === "A" ? "方案A 单人独资" : "方案B 团队分工"} · 局号 ${esc(S.cfg.seed)}</small></div></div>
+    <div class="brand"><span class="logo">🚛</span><div><b>${esc(S.cfg.company)}</b><small>${easy() ? "🌱 简单" : "🏆 标准"} · ${S.cfg.mode === "A" ? "方案A 单人" : "方案B 团队"} · 局号 ${esc(S.cfg.seed)}</small></div></div>
     <div class="round">第 <b>${S.round}</b> / ${S.cfg.rounds} 周<small>${CLOCK[S.phase] || ""}</small></div>
     <div class="phases">${ph}</div>
     <div class="kpis">
@@ -362,6 +366,7 @@ function orderFields(o) {
     <dt>件数</dt><dd>${o.pieces} 件</dd>
     <dt>单件尺寸</dt><dd>${o.dims.join("×")} cm</dd>
     <dt>毛重</dt><dd>${o.kg.toLocaleString()} kg</dd>
+    ${easy() ? easyVolume(o) : ""}
     <dt>起讫地</dt><dd>${o.from} → ${o.to}</dd>
     <dt>时限</dt><dd>${time}</dd>
     <dt>特殊要求</dt><dd>${special}</dd>
@@ -468,7 +473,7 @@ function renderQuoteCard(o) {
       ${plan}
       ${rateBasis(o, f)}
       <div class="fi"><label>② 计费</label>${cw ? `<div class="inl"><input type="number" step="0.5" min="0" data-f="cw" data-id="${o.id}" value="${esc(f.cw)}" placeholder="${cw.label}"><span>${cw.unit}</span></div>` : `<p class="muted sm">${unitHint || ""}</p>`}</div>
-      <div class="fi"><label>③ 变动成本（自己算）</label><div class="inl"><input type="number" min="0" data-f="cost" data-id="${o.id}" value="${esc(f.cost)}" placeholder="运费＋杂费"><span>元</span></div></div>
+      <div class="fi"><label>③ 变动成本${easy() ? "" : "（自己算）"}</label><div class="inl"><input type="number" min="0" data-f="cost" data-id="${o.id}" value="${esc(f.cost)}" placeholder="运费＋杂费"><span>元</span></div>${easy() ? `<div class="calc" id="calc-${o.id}">${calcHelper(o, f)}</div>` : ""}</div>
       <div class="fi"><label>④ 报价</label><div class="inl"><input type="number" min="0" data-f="quote" data-id="${o.id}" value="${esc(f.quote)}" placeholder="报给客户的价"><span>元</span></div><small class="margin" id="mg-${o.id}">${marginText(f)}</small></div>
       ${q?.reason ? `<div class="alert bad">🚫 调度退回：${esc(q.reason)}</div>` : ""}
       ${status === "maybe" ? `<div class="alert warn">客户说再看看……你还有一次改价机会。</div>` : ""}
@@ -534,6 +539,121 @@ function rateBasis(o, f) {
   }
   return `<details class="basis" open><summary>📋 计费依据（规则可以查，数要自己算）</summary><table>${rows}</table>
     <p class="fx">🧮 ${formula}；<b>报价 ＝ 变动成本 ＋ 你想要的毛利</b></p>${note ? `<p class="pn">${note}</p>` : ""}</details>`;
+}
+
+// ---------- 简单模式的辅助 ----------
+// 订单卡上预先印好体积和体积重量（设计方案第十四节：只留“取大和进位”给学生判）
+function easyVolume(o) {
+  const L = LANES[o.lane].lines;
+  let vw = "";
+  if (L.includes("LTL")) vw = `${o.m3} × 333 ＝ ${Math.round(o.m3 * 333).toLocaleString()} kg`;
+  else if (L.includes("AIR")) vw = `${(o.pieces * o.dims[0] * o.dims[1] * o.dims[2]).toLocaleString()} cm³ ÷ 6000 ＝ ${Math.round((o.pieces * o.dims[0] * o.dims[1] * o.dims[2]) / 6000).toLocaleString()} kg`;
+  else if (L.includes("LCL")) vw = `${o.m3} 运费吨（1 m³ ＝ 1 运费吨）`;
+  return `<dt>总体积</dt><dd>${o.m3} m³</dd>${vw ? `<dt>体积重量</dt><dd class="vw">${vw}</dd>` : ""}`;
+}
+// 按学生选的方案和自己填的计费重量算变动成本（计费重量填错，这里也跟着错）
+function calcHelper(o, f) {
+  const plan = planFrom(f);
+  const r = planCost(o, plan, env(), { ownLeft: ownLeft() });
+  if (!r.ok) return `<span class="muted">🧮 ${esc(r.reason)}</span>`;
+  const need = chargeableFor(o, plan);
+  let cost = r.cost;
+  if (need) {
+    const cw = +f.cw;
+    if (!(cw > 0)) return `<span class="muted">🧮 先在②填好${need.label}，这里帮你算运费。</span>`;
+    const L = LANES[o.lane];
+    const unit = plan.line === "LTL" ? LTL_RATE * L.km * roadMult(env(), o.lane) : plan.line === "LCL" ? SEA[L.port].lcl : plan.line === "AIR" ? AIR.rate + AIR.fuel : MM.airRate;
+    cost = Math.round(r.cost + (cw - need.v) * unit);
+  }
+  const lines = need ? "" : `<small>${r.lines.map(([k, v]) => `${esc(k)} ＝ ${v.toLocaleString()}`).join("；")}</small>`;
+  return `🧮 按你选的方案${need ? `和你填的${need.label}` : ""}，变动成本 ≈ <b>${cost.toLocaleString()} 元</b> <button class="btn sm" data-act="useCalc" data-id="${o.id}" data-v="${cost}">用这个数</button>${lines}
+    <small>建议报价 ${Math.round(cost * 1.2).toLocaleString()}～${Math.round(cost * 1.4).toLocaleString()} 元（毛利率约 17%～29%）</small>`;
+}
+
+// ---------- 新手引导：根据当前状态告诉学生下一步做什么 ----------
+function guideText() {
+  if (S.phase === "open") {
+    if (S.suspendedNow) return "本周停业整顿，不能接单。直接点“本周不接单”往下走。";
+    if (S.comply && !S.comply.choice) return "📞 先处理上面的<b>客户来电</b>：三个选项没有对错提示，后果可能几周后才显形。想一想：如果被查到会怎样？";
+    const k = S.selected.size;
+    if (!k) return `点沙盘上的<b>气泡</b>或下面的<b>订单卡</b>圈单，本周最多 ${S.capacity} 单。挑单三看：① 时限做不做得到；② 车装不装得下；③ 单子大不大——每周固定成本 1.2 万元，光接小单赚不回来。🔒 的单是还没开放或缺资质。`;
+    if (k < S.capacity) return `已圈 ${k} 单，还能再圈 ${S.capacity - k} 单。圈好了点“去报价”。`;
+    return "名额圈满了，点“去报价”。";
+  }
+  if (S.phase === "quote") {
+    const list = S.orders.filter((o) => S.selected.has(o.id));
+    const o = list.find((x) => !["sign", "lost", "abandon"].includes(S.quotes[x.id]?.status));
+    if (!o) return "都报完了，点“去作业执行”。没签下的单，结算时会告诉你客户心里的价是多少。";
+    const f = form(o), q = S.quotes[o.id], who = `「${o.id} → ${o.to}」`;
+    if (q?.status === "maybe") return `${who}客户说<b>再看看</b>——你的价比他心里的价高了一点点。降一点再报，只有这一次机会。`;
+    if (q?.reason) return `${who}被调度退回了：看红框里的原因，改方案再报。`;
+    if (f.line === "FTL" && !f.veh) return `${who}先<b>选车</b>：货重 ${orderT(o).toFixed(1)} t${easy() ? `、体积 ${o.m3} m³` : "，体积用 件数×单件尺寸 自己算"}。车的载重和容积都要够；装得越满越省钱。整车按车收费，看下面“计费依据”里各车型的趟成本。`;
+    if ((f.line === "FCL" || f.line === "RAIL" || (f.line === "MM" && f.route && f.route !== "AIRALL")) && !Object.values(f.boxes).some(Boolean)) return `${who}选<b>箱型和箱量</b>：几个箱子合起来，容积和载重都要装得下这票货。`;
+    if ((f.line === "FCL" || f.line === "LCL") && !+f.sail) return `${who}从船期表选<b>一班船</b>：截港日不能早于货备好那天，到港日要赶得上客户的期限。`;
+    if (f.line === "MM" && !f.route) return `${who}比选<b>三条通道</b>：海铁最便宜但最慢，全程空运最快但最贵，按客户的期限挑。`;
+    const need = chargeableFor(o, planFrom(f));
+    if (need && !(+f.cw > 0)) {
+      const how = { LTL: "取 毛重 和 体积重量（体积×333 kg/m³）里大的那个，再按 0.5 t 往上进位", LCL: "取 重量吨 和 体积吨（1 m³＝1 运费吨）里大的那个，再按 0.5 往上进位", AIR: "取 毛重 和 体积重量（长×宽×高÷6000）里大的那个，再按 0.5 kg 往上进位" }[f.line] || "毛重和体积重量取大，再进位";
+      return `${who}算<b>${need.label}</b>：${how}。${easy() ? "体积重量已经印在订单详情里了，只剩取大和进位。" : ""}注意：客户嘴上说的重量不一定是计费重量！`;
+    }
+    if (!(+f.cost > 0)) return easy() ? `${who}看 🧮 帮你算的<b>变动成本</b>，点“用这个数”；也可以按“计费依据”里的公式自己算一遍核对。` : `${who}按上面“计费依据”里的公式算<b>变动成本</b>：运费＋各项杂费。`;
+    if (!(+f.quote > 0)) return `${who}定<b>报价</b>＝变动成本＋毛利。一般加 20%～40%：报太高客户找别家，报太低接了也亏。`;
+    return `${who}点“<b>报给客户</b>”，看客户怎么说。`;
+  }
+  if (S.phase === "ops") {
+    const op = S.ops?.[S.opsActive];
+    const all = Object.values(S.ops || {});
+    if (!all.length) return "本周没有成交的单，点“去结算”。";
+    if (all.every((x) => x.done || x.failed)) return "全部交付了，点“去结算”看本周赚了多少。";
+    if (!op || op.done || op.failed) return "点上面还没完成的订单，继续作业。";
+    switch (op.stage) {
+      case "chain": return `把<b>工序卡</b>按业务发生的先后顺序点进流水线。先想：这票货从接单到交付，要经过哪些环节？${easy() ? "点错了会提示下一步是什么。" : "池子里混着别的运输方式的卡。"}`;
+      case "decide": return "判断<b>货物性质</b>：品名里有没有锂电池、化学品？客户说的不一定对，瞒报出事要追责。";
+      case "docs": return `挑出这票要用的<b>单证</b>${easy() ? `（${DOC_REQ[op.line].length} 张）` : ""}，按业务先后排好再提交。走公路用不上海运的单证。`;
+      case "transit": return "货在路上了（看沙盘上那辆车）。<b>可以先切到别的订单继续作业</b>，车到了会提醒你签收。";
+      case "event": return "在途<b>出事了</b>：从下面两个办法里选一个。比一比哪个花钱多、哪个会耽误时间（超时要赔合同额 20%）。";
+      case "deliver": return "车到了，点“<b>签收、取回单</b>”——没有回单，财务不能付款。";
+    }
+    return "";
+  }
+  if (S.phase === "settle") return `先看“<b>本周最大的坑</b>”，再看逐单复盘：你填的计费量和成本跟实际差多少？固定成本每周 1.2 万元是硬支出。看完点“${S.round < S.cfg.rounds ? "进入下一周" : "查看最终成绩"}”。`;
+  return "";
+}
+
+// ---------- 每个阶段第一次进入时的讲解卡 ----------
+const COACH = {
+  open: { t: "欢迎当老板！", b: [
+    "你在<b>南宁</b>开了一家小运输公司：起步资金 <b>20 万元</b>，一台 4.2 m 车、一台 9.6 m 车、一个档口。",
+    "每周要付 <b>1.2 万元固定成本</b>（车、场地、人工），不接单也照扣——所以要接够单、算准价。",
+    "每周四步：<b>① 开盘圈单 → ② 报价 → ③ 作业送货 → ④ 结算</b>。左边面板顶上的“👉 现在要做”会一直告诉你下一步。",
+    "沙盘操作：<b>拖动</b>移动视角，<b>滚轮</b>缩放，右键拖动旋转；城市上空的<b>气泡</b>就是客户询价，点它就能圈单。",
+    "目标：<b>多赚钱、准时交货、不违规</b>。三家对手公司也在经营，看谁的净资产最高。",
+  ] },
+  quote: { t: "报价：算清三笔账", b: [
+    "<b>第一笔：计费重量</b>——不是客户说的毛重！零担取 毛重 和 体积×333 kg/m³ 里大的那个，再按 0.5 t 进位。",
+    "<b>第二笔：变动成本</b>——按“计费依据”里的费率算运费，再加装卸、单证等杂费。",
+    "<b>第三笔：报价</b>＝变动成本＋毛利。客户只会说“签了／再看看／太贵了”，不告诉你对错。",
+    "例：8.4 m³、2.1 t 的服装发广州 600 km。体积重量 8.4×333＝2797 kg＝2.80 t，比 2.1 t 大，进位到 <b>3.0 t</b>；运费 3.0×0.45×600＝810，加装卸 150，成本 <b>960 元</b>，报 1200 左右能成交又能赚。按 2.1 t 算就会报低、亏本。",
+  ] },
+  ops: { t: "作业：一步一步把货送到", b: [
+    "每票货都要走完五段：<b>询价受理 → 方案设计 → 单证作业 → 在途执行 → 交付结算</b>（订单标签下的小绿条就是进度）。",
+    "<b>工序卡</b>按业务先后顺序点，点错会被退回——就像真的业务员会听到的那句话。",
+    "<b>单证</b>按顺序排进流水线，提交通过后车就出发，沙盘上能看到它在路上跑。",
+    "路上可能<b>出事</b>（车坏了、查验、暴雨），车会停下等你决定。到了以后记得<b>签收、取回单</b>。",
+  ] },
+  settle: { t: "结算：看账本说话", b: [
+    "<b>本周净利 ＝ 收入 − 变动成本 − 固定成本 1.2 万 − 罚金</b>。亏了就消耗你的本金。",
+    "“<b>本周最大的坑</b>”是这周最该改的一个错误。",
+    "逐单复盘里能看到<b>客户心里的价</b>，对比一下你的报价报高了还是报低了。",
+  ] },
+};
+function coach(phase) {
+  if (!S?.cfg.guide || S.coached.has(phase) || !COACH[phase]) return;
+  S.coached.add(phase);
+  const c = COACH[phase];
+  $("#modal").innerHTML = `<div class="mbox coach"><div class="ci">${{ open: "🏢", quote: "🧮", ops: "🚛", settle: "📊" }[phase]}</div><h3>${c.t}</h3><ul>${c.b.map((x) => `<li>${x}</li>`).join("")}</ul>
+    <div class="actions"><button class="btn" data-act="closeModal">明白了，开始 →</button></div></div>`;
+  $("#modal").classList.add("show");
 }
 
 function marginText(f) {
@@ -620,7 +740,7 @@ function setupOps() {
   const rng = makeRng(hashSeed(`${S.cfg.seed}@ops${S.round}`));
   for (const o of signed) {
     const line = S.quotes[o.id].plan.line;
-    const pool = rng.shuffle([...CHAINS[line], ...DISTRACT[line]]);
+    const pool = rng.shuffle(easy() ? [...CHAINS[line]] : [...CHAINS[line], ...DISTRACT[line]]);
     S.ops[o.id] = { line, pool, chain: [], docs: [], parties: {}, docTries: 0, stage: "chain", extras: [], delayH: 0, done: false, failed: false, msg: "" };
   }
   // 作业类事件落到哪一票
@@ -698,6 +818,7 @@ function clickStep(id, s) {
       const other = Object.keys(CHAINS).find((k) => CHAINS[k].includes(s));
       op.msg = `↩️ 退回：“「${STEPS[s].t}」是${LINES[other].name}的工序，你这票走的是${LINES[op.line].name}。”`;
     }
+    if (easy()) op.msg += `<br>💡 提示：下一步应该是「${STEPS[next].t}」。`;
     op.msgKind = "bad";
   }
   render();
@@ -757,12 +878,13 @@ function renderDocs(o, op) {
     ${deep ? `<select data-f="issuer" data-d="${d}" data-id="${o.id}"><option value="">签发人…</option>${ISSUERS.map((x) => `<option ${op.parties[d]?.issuer === x ? "selected" : ""}>${x}</option>`).join("")}</select>
     <select data-f="holder" data-d="${d}" data-id="${o.id}"><option value="">持单人…</option>${HOLDERS.map((x) => `<option ${op.parties[d]?.holder === x ? "selected" : ""}>${x}</option>`).join("")}</select>` : ""}
     <button class="x" data-act="undoc" data-id="${o.id}" data-d="${d}">✕</button></div>`).join("");
-  return `<div class="stagebox"><h3>③ 单证作业 <small>从单证池里挑出这票货要用的单证，按业务顺序排进流水线${deep ? "，并填对签发人和持单人" : ""}</small></h3>
+  return `<div class="stagebox"><h3>③ 单证作业 <small>从单证池里挑出这票货要用的单证，按业务顺序排进流水线${deep ? "，并填对签发人和持单人" : ""}${easy() ? `（这票要 ${DOC_REQ[op.line].length} 张）` : ""}</small></h3>
     <div class="docpool">${pool.map((d) => `<button class="doc" data-act="adddoc" data-id="${o.id}" data-d="${d}">📄 ${DOCS[d].name}</button>`).join("")}</div>
     <div class="docline">${rows || `<p class="muted">流水线还是空的。</p>`}</div>
     <button class="btn" data-act="checkDocs" data-id="${o.id}">提交单证</button></div>`;
 }
 function docDeep() {
+  if (easy()) return false;
   if (S.cfg.docDepth === "full") return true;
   if (S.cfg.docDepth === "key") return false;
   return S.cfg.mode === "B";
@@ -789,6 +911,7 @@ function checkDocs(id) {
   if (err) {
     S.roundRework++; S.tot.rework++;
     op.msg = "↩️ 退回：" + err; op.msgKind = "bad";
+    if (easy()) op.msg += `<br>💡 提示：这票要 ${need.length} 张单证，顺序是 ${need.map((d) => DOCS[d].name).join(" → ")}。`;
   } else {
     S.tot.docTotal++;
     if (op.docTries === 1) S.tot.docFirst++;
@@ -950,7 +1073,7 @@ function settle(forced) {
     loanNote = `现金断裂！自动发放纾困贷款 ${yuan(LOAN)}（客户信誉受损，财务得分减半）。`;
   }
   // 产能惩罚：本周返工每 3 次，下周少 1 个作业名额
-  S.capPenalty += Math.floor(S.roundRework / 3);
+  if (!easy()) S.capPenalty += Math.floor(S.roundRework / 3);
   // 对手
   const rr = makeRng(hashSeed(`${S.cfg.seed}@rv${r}`));
   for (const rv of S.rivals) {
@@ -1054,7 +1177,7 @@ function renderEnd() {
     <table class="review"><tr><th>成员</th><th>团队分×70%</th><th>互评（0–20）</th><th>岗位（0–10）</th><th>个人成绩</th></tr>
     ${S.cfg.members.map((m, i) => `<tr><td>${esc(m)}</td><td>${(s.total * 0.7).toFixed(1)}</td><td><input type="number" min="0" max="20" class="pe" data-i="${i}" data-k="peer" value="16"></td><td><input type="number" min="0" max="10" class="pe" data-i="${i}" data-k="post" value="8"></td><td id="ind-${i}">${(s.total * 0.7 + 24).toFixed(1)}</td></tr>`).join("")}</table></div>` : "";
   return `<div class="end">
-    <div class="hero"><div class="grade g${s.grade}">${s.grade}</div><div><h1>${esc(S.cfg.company)}</h1><p>${S.cfg.rounds} 周经营结束 · ${S.cfg.mode === "A" ? "方案A 单人独资" : "方案B 团队分工"} · 局号 ${esc(S.cfg.seed)}</p><p class="big">${s.total} <small>/ 100 分</small></p></div></div>
+    <div class="hero"><div class="grade g${s.grade}">${s.grade}</div><div><h1>${esc(S.cfg.company)}</h1><p>${S.cfg.rounds} 周经营结束 · ${easy() ? "简单模式" : "标准模式"} · ${S.cfg.mode === "A" ? "方案A 单人独资" : "方案B 团队分工"} · 局号 ${esc(S.cfg.seed)}</p><p class="big">${s.total} <small>/ 100 分</small></p></div></div>
     ${S.finalLater.map((x) => `<div class="alert bad">⏳ 事后清算：${esc(x[0])}</div>`).join("")}
     <div class="grid2">
       <div class="card"><h4>四维评分</h4>${dims.map(([k, v, m, d]) => `<div class="dim"><div class="row"><span>${k}</span><b>${v} / ${m}</b></div><div class="meter"><i style="width:${(v / m) * 100}%"></i></div><small class="muted">${esc(d)}</small></div>`).join("")}</div>
@@ -1083,6 +1206,11 @@ function renderSetup() {
     <div class="card"><h4>一个世界，一套机制，五个可插拔模块</h4>
       <p>每周四个阶段：<b>① 市场开盘</b>（看订单、抽事件卡）→ <b>② 报价投标</b>（自己算计费重量和成本，客户只回“签了／再看看／太贵了”）→ <b>③ 作业执行</b>（按顺序走工序链、排单证，点错就被退回）→ <b>④ 结算复盘</b>（算净利、看排名、点出本周最大的坑）。</p></div>
     <div class="card form">
+      <div class="fi"><label>难度</label><div class="levels">
+        <label class="lvl ${f.level === "easy" ? "on" : ""}"><input type="radio" name="level" value="easy" data-s="level" ${f.level === "easy" ? "checked" : ""}><b>🌱 简单模式</b><small>第一次玩、课堂体验用。每周 6 张单、最多接 3 单；客户出价更宽松；订单卡印好体积和体积重量，🧮 帮你算成本、给建议报价；工序卡没有干扰卡，点错就提示下一步；单证只排顺序。</small></label>
+        <label class="lvl ${f.level === "std" ? "on" : ""}"><input type="radio" name="level" value="std" data-s="level" ${f.level === "std" ? "checked" : ""}><b>🏆 标准模式</b><small>综合实训、技能竞赛用。按设计方案原规则：每周 8 张单、接 5 单，计费重量和成本全靠自己算，工序卡里混着干扰卡，返工多了下周少接单。</small></label></div>
+        <small class="muted">两种难度的成绩分开排名，不要混排。</small></div>
+      <label class="cbx"><input type="checkbox" data-s="guide" ${f.guide ? "checked" : ""}> 新手引导（每个阶段第一次进入时讲解规则，面板顶上一直提示“现在要做什么”）</label>
       <div class="fi"><label>分组方案</label><div class="radios">
         <label class="radio ${f.mode === "A" ? "on" : ""}"><input type="radio" name="mode" value="A" data-s="mode" ${f.mode === "A" ? "checked" : ""}> 方案A 单人独资（一人一司）</label>
         <label class="radio ${f.mode === "B" ? "on" : ""}"><input type="radio" name="mode" value="B" data-s="mode" ${f.mode === "B" ? "checked" : ""}> 方案B 团队分工（4—6 人／组，五岗轮换）</label></div>
@@ -1172,6 +1300,7 @@ function goQuote(forced) {
   render();
   const first = S.orders.find((o) => S.selected.has(o.id));
   if (world && first) world.focusLane(first.lane);
+  if (first) coach("quote");
 }
 function goOps(forced) {
   const list = S.orders.filter((o) => S.selected.has(o.id));
@@ -1183,6 +1312,7 @@ function goOps(forced) {
   startTimer();
   render();
   if (world) world.view("hq");
+  if (Object.keys(S.ops).length) coach("ops");
 }
 function goSettle(forced) {
   const signed = S.orders.filter((o) => S.quotes[o.id]?.status === "sign");
@@ -1194,6 +1324,7 @@ function goSettle(forced) {
   render();
   if (world) world.view("overview");
   const st = S.lastSettle;
+  setTimeout(() => coach("settle"), 2300);
   splash(`<small>第 ${S.round} 周结算</small><b class="${st.net < 0 ? "neg" : "pos"}">${st.net < 0 ? "−" : "＋"}${Math.abs(Math.round(st.net)).toLocaleString()} 元</b><p>净资产 ${wan(netAssets())}</p>`);
 }
 function chooseComply(k) {
@@ -1233,6 +1364,7 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "pick": pickOrder(id); break;
+    case "useCalc": { const fm = S.forms[id]; fm.cost = t.dataset.v; const inp = document.querySelector(`input[data-f="cost"][data-id="${id}"]`); if (inp) inp.value = fm.cost; const g = $(".guide p"); if (g) g.innerHTML = guideText(); const m = $(`#mg-${id}`); if (m) m.textContent = marginText(fm); break; }
     case "view": if (world) { world.spin(false); world.view(t.dataset.v); } break;
     case "togglePanel": panelHidden = !panelHidden; render(); break;
     case "follow": { const o = S.orders.find((x) => x.id === id); if (world) world.focusLane(o.lane, S.quotes[id].plan.route); break; }
@@ -1279,8 +1411,9 @@ function onField(e) {
   if (t.dataset.s) {
     const k = t.dataset.s;
     setup[k] = t.type === "checkbox" ? t.checked : t.value;
-    if (e.type === "change" && (k === "mode" || k === "rounds" || k === "timer")) {
+    if (e.type === "change" && (k === "mode" || k === "rounds" || k === "timer" || k === "level")) {
       if (k === "mode") setup.rounds = setup.mode === "A" ? 3 : 6;
+      if (k === "level") Object.assign(setup, setup.level === "easy" ? { rounds: 3, scope: "road", timer: "off", guide: true } : { timer: "soft" });
       render();
     }
     return;
@@ -1307,6 +1440,10 @@ function onField(e) {
   if (["cw", "cost", "quote"].includes(f)) {
     const el = $(`#mg-${id}`);
     if (el) el.textContent = marginText(fm);
+    const c = $(`#calc-${id}`);
+    if (c && f !== "cost" && f !== "quote") c.innerHTML = calcHelper(S.orders.find((x) => x.id === id), fm);
+    const g = $(".guide p");
+    if (g) g.innerHTML = guideText();
     return;
   }
   if (e.type === "change") {
