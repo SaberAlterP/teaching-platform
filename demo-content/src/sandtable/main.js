@@ -44,6 +44,9 @@ let toastTimer = 0;
 // ================= 开局 =================
 const setupDefaults = { level: "easy", guide: true, mode: "A", rounds: 3, scope: "road", seed: "1", company: "", members: "", timer: "off", teacher: false, docDepth: "auto" };
 const easy = () => S?.cfg.level === "easy";
+// 简单模式只接 3 单，人手和场地也小一号：固定成本 7000 元/周
+const fixedCost = () => (easy() ? 7000 : FIXED_COST);
+const fixText = () => (easy() ? "7000 元" : "1.2 万元");
 let setup = { ...setupDefaults };
 
 function newGame(cfg) {
@@ -576,7 +579,7 @@ function guideText() {
     if (S.suspendedNow) return "本周停业整顿，不能接单。直接点“本周不接单”往下走。";
     if (S.comply && !S.comply.choice) return "📞 先处理上面的<b>客户来电</b>：三个选项没有对错提示，后果可能几周后才显形。想一想：如果被查到会怎样？";
     const k = S.selected.size;
-    if (!k) return `点沙盘上的<b>气泡</b>或下面的<b>订单卡</b>圈单，本周最多 ${S.capacity} 单。挑单三看：① 时限做不做得到；② 车装不装得下；③ 单子大不大——每周固定成本 1.2 万元，光接小单赚不回来。🔒 的单是还没开放或缺资质。`;
+    if (!k) return `点沙盘上的<b>气泡</b>或下面的<b>订单卡</b>圈单，本周最多 ${S.capacity} 单。挑单三看：① 时限做不做得到；② 车装不装得下；③ 单子大不大——每周固定成本 ${fixText()}，光接小单赚不回来。🔒 的单是还没开放或缺资质。`;
     if (k < S.capacity) return `已圈 ${k} 单，还能再圈 ${S.capacity - k} 单。圈好了点“去报价”。`;
     return "名额圈满了，点“去报价”。";
   }
@@ -616,7 +619,7 @@ function guideText() {
     }
     return "";
   }
-  if (S.phase === "settle") return `先看“<b>本周最大的坑</b>”，再看逐单复盘：你填的计费量和成本跟实际差多少？固定成本每周 1.2 万元是硬支出。看完点“${S.round < S.cfg.rounds ? "进入下一周" : "查看最终成绩"}”。`;
+  if (S.phase === "settle") return `先看“<b>本周最大的坑</b>”，再看逐单复盘：你填的计费量和成本跟实际差多少？固定成本每周 ${fixText()} 是硬支出。看完点“${S.round < S.cfg.rounds ? "进入下一周" : "查看最终成绩"}”。`;
   return "";
 }
 
@@ -624,7 +627,7 @@ function guideText() {
 const COACH = {
   open: { t: "欢迎当老板！", b: [
     "你在<b>南宁</b>开了一家小运输公司：起步资金 <b>20 万元</b>，一台 4.2 m 车、一台 9.6 m 车、一个档口。",
-    "每周要付 <b>1.2 万元固定成本</b>（车、场地、人工），不接单也照扣——所以要接够单、算准价。",
+    "每周要付 <b>{FIX}固定成本</b>（车、场地、人工），不接单也照扣——所以要接够单、算准价。",
     "每周四步：<b>① 开盘圈单 → ② 报价 → ③ 作业送货 → ④ 结算</b>。左边面板顶上的“👉 现在要做”会一直告诉你下一步。",
     "沙盘操作：<b>拖动</b>移动视角，<b>滚轮</b>缩放，右键拖动旋转；城市上空的<b>气泡</b>就是客户询价，点它就能圈单。",
     "目标：<b>多赚钱、准时交货、不违规</b>。三家对手公司也在经营，看谁的净资产最高。",
@@ -642,7 +645,7 @@ const COACH = {
     "路上可能<b>出事</b>（车坏了、查验、暴雨），车会停下等你决定。到了以后记得<b>签收、取回单</b>。",
   ] },
   settle: { t: "结算：看账本说话", b: [
-    "<b>本周净利 ＝ 收入 − 变动成本 − 固定成本 1.2 万 − 罚金</b>。亏了就消耗你的本金。",
+    "<b>本周净利 ＝ 收入 − 变动成本 − 固定成本 {FIX} − 罚金</b>。亏了就消耗你的本金。",
     "“<b>本周最大的坑</b>”是这周最该改的一个错误。",
     "逐单复盘里能看到<b>客户心里的价</b>，对比一下你的报价报高了还是报低了。",
   ] },
@@ -651,7 +654,7 @@ function coach(phase) {
   if (!S?.cfg.guide || S.coached.has(phase) || !COACH[phase]) return;
   S.coached.add(phase);
   const c = COACH[phase];
-  $("#modal").innerHTML = `<div class="mbox coach"><div class="ci">${{ open: "🏢", quote: "🧮", ops: "🚛", settle: "📊" }[phase]}</div><h3>${c.t}</h3><ul>${c.b.map((x) => `<li>${x}</li>`).join("")}</ul>
+  $("#modal").innerHTML = `<div class="mbox coach"><div class="ci">${{ open: "🏢", quote: "🧮", ops: "🚛", settle: "📊" }[phase]}</div><h3>${c.t}</h3><ul>${c.b.map((x) => `<li>${x.replaceAll("{FIX}", fixText())}</li>`).join("")}</ul>
     <div class="actions"><button class="btn" data-act="closeModal">明白了，开始 →</button></div></div>`;
   $("#modal").classList.add("show");
 }
@@ -795,7 +798,7 @@ function renderChain(o, op) {
   const need = CHAINS[op.line];
   const slots = need.map((s, i) => `<div class="slot ${op.chain[i] ? "fill" : ""}"><b>${i + 1}</b>${op.chain[i] ? STEPS[op.chain[i]].t : ""}</div>`).join("");
   const pool = op.pool.filter((s) => !op.chain.includes(s)).map((s) => `<button class="step" data-act="step" data-id="${o.id}" data-s="${s}">${STEPS[s].t}</button>`).join("");
-  return `<div class="stagebox"><h3>作业流水线 <small>按业务顺序点工序卡（混有别的业务线的干扰卡）</small></h3>
+  return `<div class="stagebox"><h3>作业流水线 <small>按业务顺序点工序卡${easy() ? "，点错会提示下一步" : "（混有别的业务线的干扰卡）"}</small></h3>
     <div class="slots">${slots}</div><div class="pool">${pool}</div></div>`;
 }
 
@@ -1065,8 +1068,8 @@ function settle(forced) {
   const recv = S.receivables.filter((x) => x.due <= r);
   S.receivables = S.receivables.filter((x) => x.due > r);
   const recvIn = recv.reduce((a, x) => a + x.amt, 0);
-  const net = rev - varCost - FIXED_COST - fines - laterFines + other;
-  S.cash += cashIn + recvIn - varCost - FIXED_COST - fines - laterFines + other;
+  const net = rev - varCost - fixedCost() - fines - laterFines + other;
+  S.cash += cashIn + recvIn - varCost - fixedCost() - fines - laterFines + other;
   let loanNote = "";
   if (S.cash < 0) {
     S.cash += LOAN; S.loans += LOAN; S.tot.cashBreak = true; S.sat = Math.max(0, S.sat - 10);
@@ -1113,7 +1116,7 @@ function renderSettle() {
   const ledger = [
     ["本周收入", st.rev, "成交并交付的合同额"],
     ["变动成本", -st.varCost, "运费、装卸、单证、事件费用、账期资金占用"],
-    ["固定成本", -FIXED_COST, "车辆、场地、人工"],
+    ["固定成本", -fixedCost(), "车辆、场地、人工"],
     ["罚金", -(st.fines + st.laterFines), "违约、超时、违规"],
     ...(st.other ? [["其他收支", st.other, st.otherLines.map((x) => x[0]).join("；")]] : []),
     ["本周净利", st.net, st.net < 0 ? "负值即消耗自有资金" : ""],
@@ -1253,7 +1256,7 @@ function quickCard() {
   <h4>车型</h4><table class="review"><tr><th>车型</th><th>载重／容积</th><th>趟成本（元）</th></tr>${v}</table>
   <h4>集装箱</h4><p>${Object.entries(BOXES).map(([k, b]) => `${k}：${b.m3} m³／${b.t} t`).join("；")}</p>
   <h4>线路</h4><p>南宁—广州 600 km（整车 24 h、零担 48 h）；南宁—北部湾港 120 km（整车 4 h、零担 24 h）；南宁—河内 400 km（行驶 8 h＋通关 12 h）；北部湾港—胡志明 3 天一班、航程 3 天；北部湾港—新加坡 5 天一班、航程 5 天；南宁—曼谷 空运含地面 6 h；成都—北部湾港 铁路 2 天；截港日＝开船前一天。</p>
-  <h4>其他</h4><p>超时违约赔合同额 20%；月结 30 天的单两周后回款，另计资金占用 1.5%；每周固定成本 ${yuan(FIXED_COST)}。</p>`;
+  <h4>其他</h4><p>超时违约赔合同额 20%；月结 30 天的单两周后回款，另计资金占用 1.5%；每周固定成本 ${yuan(fixedCost())}。</p>`;
 }
 function mapSvg() {
   const edges = [["南宁", "广州", "#2f6fed", "公路 600 km"], ["南宁", "北部湾港", "#2f6fed", "公路 120 km"], ["南宁", "河内", "#2f6fed", "公路·友谊关"], ["北部湾港", "胡志明", "#0891b2", "海运 3 天"], ["北部湾港", "新加坡", "#0891b2", "海运 5 天"], ["南宁", "曼谷", "#d97706", "空运"], ["成都", "北部湾港", "#7c3aed", "铁路 2 天"]];
@@ -1265,9 +1268,9 @@ function mapSvg() {
 function rulesText() {
   return `<h3>📘 规则要点</h3>
   <ol class="rules">
-    <li><b>起步</b>：起始资金 20 万元，自有 4.2 m 厢车（每周 4 趟）、9.6 m 厢车（每周 3 趟）各一台，档口 200 m²，调度与操作 2 人——<b>每周最多处理 5 单</b>。每周固定成本 1.2 万元。冷藏车、6.8 m、13 m 车只能外租。</li>
+    <li><b>起步</b>：起始资金 20 万元，自有 4.2 m 厢车（每周 4 趟）、9.6 m 厢车（每周 3 趟）各一台，档口 200 m²，调度与操作 2 人——<b>每周最多处理 ${easy() ? 3 : 5} 单</b>。每周固定成本 ${fixText()}。冷藏车、6.8 m、13 m 车只能外租。</li>
     <li><b>报价三步</b>：先算计费重量（不是毛重）→ 套运价公式算运费 → 加装卸、单证、保险得变动成本，再加目标毛利形成报价。客户不判对错，只回“签了／再看看（可改一次价）／太贵了”。</li>
-    <li><b>作业流水线</b>：每票货按顺序点工序卡，顺序颠倒、用了别的业务线的卡，都会被具体的理由退回。单证要按业务顺序排进流水线。<b>每周返工每满 3 次，下周少 1 个作业名额。</b></li>
+    <li><b>作业流水线</b>：每票货按顺序点工序卡，顺序颠倒、用了别的业务线的卡，都会被具体的理由退回。单证要按业务顺序排进流水线。${easy() ? "简单模式下点错会提示下一步，不扣下周名额。" : "<b>每周返工每满 3 次，下周少 1 个作业名额。</b>"}</li>
     <li><b>时效</b>：方案赶不上客户时限、在途耽误导致超时，赔合同额 20%。海运截港日＝开船前一天，货备好晚于截港日就赶不上那班船。</li>
     <li><b>资质</b>：海运（含多式联运）要先取得货代备案和无船承运人资格，空运要取得航空销售代理资格——花钱，且下周才生效。</li>
     <li><b>铁路计划</b>：提报月计划后 4 周内请求车批复率 90%；临时请求只有 35%，批不下来货要等一周。</li>
@@ -1441,9 +1444,12 @@ function onField(e) {
     const el = $(`#mg-${id}`);
     if (el) el.textContent = marginText(fm);
     const c = $(`#calc-${id}`);
-    if (c && f !== "cost" && f !== "quote") c.innerHTML = calcHelper(S.orders.find((x) => x.id === id), fm);
-    const g = $(".guide p");
-    if (g) g.innerHTML = guideText();
+    // 只在输入时刷新：失去焦点的 change 事件里重画，会把正要点的“用这个数”按钮换掉
+    if (e.type === "input") {
+      if (c && f === "cw") c.innerHTML = calcHelper(S.orders.find((x) => x.id === id), fm);
+      const g = $(".guide p");
+      if (g) g.innerHTML = guideText();
+    }
     return;
   }
   if (e.type === "change") {
