@@ -417,8 +417,9 @@ export function finishOrder(rng, o, env, opts = {}) {
   o.basePlan = best ? best.plan : null;
   if (o.cap == null && o.base != null) {
     // 毛利率 25%—40% ⇒ 上限≈成本×1.33—1.6；约一成是“薄利单”，算准了也只能赚一点
-    const thin = rng() < 0.08;
+    const thin = rng() < 0.08 && !opts.easy;
     let f = thin ? rng.range(1.08, 1.18) : rng.range(1.38, 1.62);
+    if (opts.easy) f += 0.12; // 简单模式：客户心理价位放宽，报得不太准也能成交、能赚
     f += ((opts.sat ?? 70) - 70) / 1000;
     if (o.pay !== "现结") f += 0.03;
     o.cap = Math.round((o.base * f) / 10) * 10;
@@ -466,22 +467,23 @@ export function sampleOrders(env) {
 }
 
 // 一回合的订单
-export function generateOrders({ seed, round, env, openLines, teaserLines = [], sat = 70, sample = false }) {
+// easy：简单模式，每周 6 单、心理价位放宽、没有薄利单
+export function generateOrders({ seed, round, env, openLines, teaserLines = [], sat = 70, sample = false, easy = false }) {
   const rng = makeRng(hashSeed(`${seed}#${round}`));
-  const n = Math.round(8 * (0.9 + (0.2 * sat) / 100));
+  const n = easy ? 6 : Math.round(8 * (0.9 + (0.2 * sat) / 100));
   const orders = [];
-  if (sample) orders.push(...sampleOrders(env));
+  if (sample) orders.push(...sampleOrders(env).map((o) => (easy ? { ...o, cap: Math.round((o.cap * 1.12) / 10) * 10 } : o)));
   const lanes = Object.keys(LANES).filter((l) => laneOpen(l, openLines));
   const bag = [];
   for (const l of lanes) for (let i = 0; i < LANE_WEIGHTS[l]; i++) bag.push(l);
   let idx = orders.length + 1;
   // 每回合至少一张整车大单，保证有钱可赚
-  if (lanes.includes("NN_GZ") && !sample) orders.push(makeOrder(rng, "NN_GZ", env, idx++, round, { sat }));
-  if (env.policy === "fruit" && lanes.includes("NN_HN")) for (let i = 0; i < 2; i++) orders.push(makeOrder(rng, "NN_HN", env, idx++, round, { sat, cold: true }));
-  while (orders.length < n && bag.length) orders.push(makeOrder(rng, rng.pick(bag), env, idx++, round, { sat }));
+  if (lanes.includes("NN_GZ") && !sample) orders.push(makeOrder(rng, "NN_GZ", env, idx++, round, { sat, easy }));
+  if (env.policy === "fruit" && lanes.includes("NN_HN")) for (let i = 0; i < 2; i++) orders.push(makeOrder(rng, "NN_HN", env, idx++, round, { sat, easy, cold: true }));
+  while (orders.length < n && bag.length) orders.push(makeOrder(rng, rng.pick(bag), env, idx++, round, { sat, easy }));
   // 下一阶段业务的“看得见吃不着”的单
   const tl = Object.keys(LANES).filter((l) => !laneOpen(l, openLines) && laneOpen(l, teaserLines));
-  if (tl.length && !orders.some((o) => !laneOpen(o.lane, openLines))) orders.push(makeOrder(rng, rng.pick(tl), env, idx++, round, { sat }));
+  if (tl.length && !orders.some((o) => !laneOpen(o.lane, openLines))) orders.push(makeOrder(rng, rng.pick(tl), env, idx++, round, { sat, easy }));
   return orders;
 }
 
