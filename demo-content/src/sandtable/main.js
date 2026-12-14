@@ -50,17 +50,20 @@ function sfx(name) {
 // ================= 状态 =================
 let G = null;
 let setup = { weeks: 6, company: "", guide: true };
-function newGame() {
+// pk：联网比赛的设置 { seed, weeks, speed, round }；同一场比赛所有人拿到一样的订单流
+function newGame(pk) {
   G = {
-    t: 0, speed: 1, paused: false, over: false, weeks: +setup.weeks, guide: setup.guide,
-    company: setup.company.trim() || "我的运输公司",
-    cash: START_CASH, shownCash: START_CASH, seq: 0, nextAt: NEXT_MIN + Math.random() * (NEXT_MAX - NEXT_MIN),
+    t: 0, speed: pk ? pk.speed : 1, paused: false, over: false, weeks: pk ? pk.weeks : +setup.weeks, guide: setup.guide,
+    company: setup.company.trim() || (pk && PK.view?.me?.name ? `${PK.view.me.name}运输` : "我的运输公司"),
+    pk: pk || null,
+    cash: START_CASH, shownCash: START_CASH, seq: 0, nextAt: 0,
     weekCharged: -1, fixedCharged: 0, lastWeek: 0,
     orders: [], jobs: [],
     stats: { signed: 0, lost: 0, missed: 0, delivered: 0, onTime: 0, late: 0, revenue: 0, cost: 0, profit: 0, docErrors: 0, runs: [] },
     streak: 0, achv: new Set(), rank: rankOf(0).name,
   };
   for (let i = 0; i < POOL_START; i++) addOrder(true);
+  G.nextAt = nextGap();
   chargeFixed();
   if (world) { world.setCompany(G.company); world.setUnlocked(unlocked(1), false); world.setQuals({}); world.spin(false); world.view("home"); }
   closeModal();
@@ -76,8 +79,26 @@ function clockText() {
 const hourOfDay = () => (G.t + START_HOUR) % 24;
 
 // ================= 来单 =================
+// 联网比赛用种子随机数：第 n 张单、第 n 个来单间隔，人人一样
+function seeded(key) {
+  let h = 2166136261;
+  for (const c of String(key)) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  let a = h >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const orderRng = (n) => (G.pk ? seeded(`${G.pk.seed}:o${n}`) : Math.random);
+function nextGap() {
+  const r = G.pk ? seeded(`${G.pk.seed}:g${G.seq}`)() : Math.random();
+  return G.t + NEXT_MIN + r * (NEXT_MAX - NEXT_MIN);
+}
 function addOrder(quiet) {
-  const o = genOrder(Math.random, G.t, week(), ++G.seq);
+  const o = genOrder(orderRng(G.seq + 1), G.t, week(), ++G.seq);
   G.orders.push(o);
   if (!quiet) { sfx("order"); if (world) world.pulseAt(o.from, 0x60a5fa, 0.6); }
   return o;
@@ -101,7 +122,7 @@ function loop(now) {
   const end = G.weeks * WEEK_H;
   if (G.t >= end) G.t = end;
   // 来单：每 2～6 小时一单，池内最多 5 单
-  if (G.t >= G.nextAt && G.orders.length < POOL_MAX) { addOrder(false); G.nextAt = G.t + NEXT_MIN + Math.random() * (NEXT_MAX - NEXT_MIN); structChanged = true; }
+  if (G.t >= G.nextAt && G.orders.length < POOL_MAX) { addOrder(false); G.nextAt = nextGap(); structChanged = true; }
   // 过期：到点没报价就消失
   for (const o of G.orders.filter((x) => x.deadlineT <= G.t)) {
     G.orders = G.orders.filter((x) => x !== o);
@@ -413,7 +434,8 @@ function endGame() {
   } catch { /* 独立打开时没有父页面 */ }
   if (world) { world.view("overview"); world.spin(true); }
   sfx("fanfare");
-  modal(`<div class="endp"><h2>${G.weeks} 周经营结束 · ${esc(G.company)}</h2><p class="sub">这不是考试，是一局经营。看看账本说了什么。</p>
+  if (G.pk) pkTick(true);
+  modal(`<div class="endp"><h2>${G.weeks} 周经营结束 · ${esc(G.company)}</h2>${G.pk ? `<div id="pkfinal">${pkFinal()}</div>` : ""}<p class="sub">这不是考试，是一局经营。看看账本说了什么。</p>
     <div class="kpis">${[["净资产", money(G.cash)], ["累计运输毛利", money(s.profit)], ["毛利率", margin + "%"], ["准点率", ontime + "%"]].map(([k, v]) => `<div><small>${k}</small><b>${v}</b></div>`).join("")}</div>
     <table class="tb"><tr><th>指标</th><th>数值</th></tr>
       <tr><td>签单 / 交付</td><td>${s.signed} / ${s.delivered}</td></tr>
@@ -426,7 +448,7 @@ function endGame() {
     </table>
     <p class="note">公司称号：${rankOf(s.delivered).icon} ${rankOf(s.delivered).name} · 成就 ${G.achv.size} 个${G.achv.size ? "：" + [...G.achv].map((k) => ACH_NAMES[k]).join("、") : ""}<br>平台成绩 ${ps.total} 分（经营 ${ps.biz}/40 · 准点 ${ps.ontime}/25 · 响应 ${ps.resp}/15 · 单证 ${ps.docs}/20）。终局时仍在途或仍在作业的单不结算。</p>
     <div class="tip info"><b>复盘三问（写三句话交上来）</b><br>1. 你最后悔的一单是哪一单？当时为什么那么报？<br>2. 便宜的方式和快的方式，你靠什么取舍？<br>3. 哪张单证你填错最多？它到底该谁签？</div>
-    <div class="foot"><button class="btn ghost" data-act="csv">⬇️ 导出经营记录</button><button class="btn ghost" data-act="copycsv">📋 复制经营记录</button><button class="btn" data-act="restart">再来一局</button></div></div>`, true);
+    <div class="foot"><button class="btn ghost" data-act="csv">⬇️ 导出经营记录</button><button class="btn ghost" data-act="copycsv">📋 复制经营记录</button>${G.pk ? "" : '<button class="btn" data-act="restart">再来一局</button>'}</div></div>`, true);
   renderAll();
 }
 
@@ -441,7 +463,7 @@ function openBoard() {
     <div class="tip info">签单 ${s.signed} · 跑单 ${s.lost} · 错过询价 ${s.missed} · 准点 ${s.onTime} / 迟到 ${s.late} · 单证错误 ${s.docErrors} 次</div>
     <h4 style="margin-top:12px">🏆 成就</h4><div class="achs">${Object.entries(ACH_NAMES).map(([k, v]) => `<span class="${G.achv.has(k) ? "on" : ""}">${v}</span>`).join("")}</div>
     <h4 style="margin-top:12px">📈 公司成长</h4><div class="achs">${RANKS.map((r) => `<span class="${G.stats.delivered >= r.min ? "on" : ""}">${r.icon} ${r.name}<small>交付 ${r.min} 单</small></span>`).join("")}</div>
-    <div class="foot"><button class="btn ghost" data-act="csv">⬇️ 导出经营记录</button><button class="btn ghost" data-act="restartAsk">重新开局</button><button class="btn" data-act="closeModal">继续经营</button></div>`);
+    <div class="foot"><button class="btn ghost" data-act="csv">⬇️ 导出经营记录</button>${G.pk ? "" : '<button class="btn ghost" data-act="restartAsk">重新开局</button>'}<button class="btn" data-act="closeModal">继续经营</button></div>`);
 }
 function csvText() {
   const s = G.stats;
@@ -465,7 +487,7 @@ function achieve(key, title, sub) {
 
 // ================= 界面渲染 =================
 function renderAll() {
-  if (!G) { renderStart(); return; }
+  if (!G) { if (PK.screen) renderPkScreen(); else renderStart(); return; }
   $("#start").hidden = true;
   $("#hud").innerHTML = renderHud();
   $("#pool").innerHTML = renderPool();
@@ -484,7 +506,7 @@ function renderHud() {
     <div class="kpi"><small>在途</small><b>${G.jobs.filter((j) => j.stage === "transit").length}</b></div>
     <div class="kpi"><small>交付 / 签单</small><b>${s.delivered} / ${s.signed}</b></div>
     <div class="sp"></div>
-    <div class="speed">${[0, 1, 2, 4].map((k) => `<button class="${(k === 0 ? G.paused : !G.paused && G.speed === k) ? "on" : ""}" data-act="speed" data-k="${k}">${k === 0 ? "⏸" : "▶" + (k > 1 ? "▶".repeat(k === 4 ? 2 : 1) : "") + " " + k + "×"}</button>`).join("")}</div>
+    ${G.pk ? `<div class="speed"><button class="on" title="联网比赛：速度由老师统一设定，不能暂停">🏆 PK · ${G.speed}×</button></div>` : `<div class="speed">${[0, 1, 2, 4].map((k) => `<button class="${(k === 0 ? G.paused : !G.paused && G.speed === k) ? "on" : ""}" data-act="speed" data-k="${k}">${k === 0 ? "⏸" : "▶" + (k > 1 ? "▶".repeat(k === 4 ? 2 : 1) : "") + " " + k + "×"}</button>`).join("")}</div>`}
     <button class="hb" data-act="board">📊 看板</button>
     <button class="hb" data-act="view" data-v="overview" title="全景">🌏</button>
     <button class="hb" data-act="mute" title="声音">${muted ? "🔇" : "🔊"}</button>`;
@@ -507,7 +529,7 @@ function renderPool() {
 function renderJobs() {
   const active = G.jobs.filter((j) => j.stage === "proc" || j.stage === "transit");
   const done = G.jobs.filter((j) => j.stage === "done" || j.stage === "late");
-  const head = `<h3>🚚 我的运输单 <small>进行中 ${active.length} · 已完成 ${done.length}</small></h3>`;
+  const head = (G.pk ? pkMini() : "") + `<h3>🚚 我的运输单 <small>进行中 ${active.length} · 已完成 ${done.length}</small></h3>`;
   if (!G.jobs.length) return head + `<div class="empty">还没有接单。<br>从左边的询价里挑一单，报个价。</div>`;
   const card = (j) => {
     const o = j.o;
@@ -587,7 +609,9 @@ function renderStart() {
     <div class="sf"><label>公司名称<input data-s="company" value="${esc(setup.company)}" placeholder="我的运输公司" maxlength="12"></label>
       <label>局长<span class="seg">${[6, 12].map((n) => `<button class="${+setup.weeks === n ? "on" : ""}" data-act="weeks" data-n="${n}">${n} 周<small>${n === 6 ? "约 17 分钟" : "约 34 分钟"}</small></button>`).join("")}</span></label>
       <label class="cb"><input type="checkbox" data-s="guide" ${setup.guide ? "checked" : ""}> 新手提示</label></div>
-    <button class="btn big go" data-act="start">开始经营 →</button>
+    <div class="startbtns"><button class="btn big go" data-act="start">开始经营 →</button>
+      <button class="btn big pkb" data-act="pkOpen" ${PK.avail ? "" : "disabled"}>🏆 联网 PK</button></div>
+    <p class="muted sm pkn">${PK.avail === null ? "正在检查能否联网…" : PK.avail ? "联网 PK：全班同一个房间，同一批订单，实时排行。老师开房，学生输入房间号加入。" : "联网 PK 要在教学平台的课时页面里打开（平台需已更新）；现在可以单人经营。"}</p>
     <p class="muted sm">操作：拖动沙盘移动视角，滚轮缩放，右键拖动旋转。顶栏可暂停、2 倍速、4 倍速。课堂上建议先用 4 倍速跑一局练手，再重新开局正式经营。</p>
   </div>`;
   if (world) { world.setPhase("setup"); world.setOrders([]); world.view("overview"); world.spin(true); }
@@ -650,6 +674,14 @@ document.addEventListener("click", (e) => {
   const a = t.dataset.act, id = t.dataset.id;
   switch (a) {
     case "start": sfx("click"); newGame(); break;
+    case "pkOpen": PK.screen = "join"; renderAll(); break;
+    case "pkBack": pkLeave(); break;
+    case "pkJoin": pkJoin(); break;
+    case "pkStart": pkCall("start", { weeks: PK.weeks, speed: PK.speed }).then((r) => { if (!r.ok) toast(r.data?.error || "开始失败", "bad"); else applyView(r.data); }); break;
+    case "pkEnd": pkCall("end").then((r) => r.ok && applyView(r.data)); break;
+    case "pkReset": pkCall("reset").then((r) => { if (r.ok) { G = null; PK.screen = "lobby"; PK.playRound = r.data.round; closeModal(); if (world) world.clearTrips(); applyView(r.data); renderAll(); } }); break;
+    case "pkOpt": PK[t.dataset.k] = +t.dataset.v; renderPkScreen(); break;
+    case "pkPlays": PK.hostPlays = !PK.hostPlays; renderPkScreen(); break;
     case "weeks": setup.weeks = +t.dataset.n; renderStart(); break;
     case "quote": openQuote(id); break;
     case "plan": quoting.sel = +t.dataset.i; quoting.q = null; sfx("click"); renderQuote(); break;
@@ -661,7 +693,7 @@ document.addEventListener("click", (e) => {
     case "parties": submitParties(); break;
     case "depart": depart(); break;
     case "follow": { const j = G.jobs.find((x) => x.id === id); if (world && j) world.focusLane(j.o.lane); break; }
-    case "speed": { const k = +t.dataset.k; if (k === 0) G.paused = !G.paused; else { G.paused = false; G.speed = k; } renderAll(); break; }
+    case "speed": { if (G.pk) break; const k = +t.dataset.k; if (k === 0) G.paused = !G.paused; else { G.paused = false; G.speed = k; } renderAll(); break; }
     case "board": openBoard(); break;
     case "view": if (world) { world.spin(false); world.view(t.dataset.v); } break;
     case "mute": muted = !muted; renderAll(); break;
@@ -682,6 +714,7 @@ document.addEventListener("input", (e) => {
   const t = e.target;
   if (t.id === "qrange") { setQuote(t.value); return; }
   if (t.dataset.s) { setup[t.dataset.s] = t.type === "checkbox" ? t.checked : t.value; return; }
+  if (t.id === "pkroom") { PK.room = t.value; return; }
 });
 document.addEventListener("change", (e) => {
   const t = e.target;
@@ -698,9 +731,208 @@ document.addEventListener("mouseover", (e) => {
   world.highlightLane(k || null);
 });
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.id === "pkroom") { pkJoin(); return; }
   if (!G || G.over || e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-  if (e.code === "Space") { e.preventDefault(); G.paused = !G.paused; renderAll(); }
+  if (e.code === "Space" && !G.pk) { e.preventDefault(); G.paused = !G.paused; renderAll(); }
 });
+
+// ================= 联网 PK =================
+// 包在沙箱 iframe 里，由课时页面以登录身份转发到 /api/pk（见 HtmlFrame）。单独打开文件时没有父页面，不能联网。
+const PK = { avail: null, room: "1", joined: false, view: null, offset: 0, screen: null, playRound: 0, lastRank: 0, busy: false, hostPlays: false, weeks: 6, speed: 1, timer: 0, countdown: 0 };
+const pkPending = new Map();
+let pkSeq = 0;
+function pkCall(op, data) {
+  return new Promise((res) => {
+    if (window.parent === window) { res({ ok: false, data: { error: "请从教学平台的课时页面打开" } }); return; }
+    const id = ++pkSeq;
+    pkPending.set(id, res);
+    parent.postMessage({ type: "tp:pk", id, op, room: PK.room, data }, "*");
+    setTimeout(() => { if (pkPending.delete(id)) res({ ok: false, timeout: true, data: { error: "连接超时" } }); }, 6000);
+  });
+}
+window.addEventListener("message", (e) => {
+  const d = e.data;
+  if (e.source !== window.parent || !d || d.type !== "tp:pk:res") return;
+  const r = pkPending.get(d.id);
+  if (r) { pkPending.delete(d.id); r(d); }
+});
+// 开局时探一下：平台转发得回来就说明能联网
+pkCall("state").then((r) => { PK.avail = !r.timeout && window.parent !== window; if (!G && !PK.screen) renderAll(); });
+
+async function pkJoin() {
+  PK.room = (PK.room || "1").trim() || "1";
+  const r = await pkCall("join");
+  if (!r.ok) { toast(r.data?.error || "加入失败", "bad"); return; }
+  sfx("deal");
+  PK.joined = true;
+  PK.screen = "lobby";
+  PK.playRound = r.data.status === "running" ? -1 : r.data.round;
+  applyView(r.data);
+  clearInterval(PK.timer);
+  PK.timer = setInterval(() => pkTick(false), 2000);
+  renderAll();
+}
+function pkLeave() {
+  clearInterval(PK.timer);
+  PK.joined = false; PK.screen = null; PK.view = null;
+  renderAll();
+}
+function pkStats(over) {
+  const s = G.stats;
+  return { net: G.cash, cash: G.cash, delivered: s.delivered, onTime: s.onTime, late: s.late, signed: s.signed, lost: s.lost, missed: s.missed, docErrors: s.docErrors, week: week(), progress: Math.min(1, G.t / (G.weeks * WEEK_H)), over };
+}
+async function pkTick(final) {
+  if (!PK.joined || (PK.busy && !final)) return;
+  PK.busy = true;
+  const playing = G && G.pk && G.pk.round === PK.view?.round;
+  const r = playing && (!G.over || final || !G.pk.finalSent) ? await pkCall("report", pkStats(G.over)) : await pkCall("state");
+  PK.busy = false;
+  if (playing && G.over && r.ok) G.pk.finalSent = true;
+  if (r.ok) applyView(r.data);
+  else if (!r.timeout && r.data?.error?.includes("房间不存在")) { toast("房间已失效（服务器重启或太久没用），请重新加入", "bad"); pkLeave(); }
+}
+function applyView(v) {
+  if (!v || v.error) return;
+  const prev = PK.view;
+  PK.view = v;
+  PK.offset = v.now - Date.now();
+  // 老师开赛：倒计时后所有人同一批订单开跑；老师默认看大屏
+  if (v.status === "running" && v.round !== PK.playRound) {
+    PK.playRound = v.round;
+    if (v.isHost && !PK.hostPlays) { PK.screen = "watch"; G = null; closeModal(); renderAll(); }
+    else pkCountdown(v);
+  }
+  if (v.status === "ended" && prev?.status !== "ended") {
+    if (G?.pk && !G.over && G.pk.round === v.round) { toast("🏁 老师结束了比赛", "info", 5000); endGame(); }
+    sfx("fanfare");
+  }
+  if (v.status === "lobby" && prev && prev.status !== "lobby" && !v.isHost) {
+    G = null; PK.screen = "lobby"; closeModal(); if (world) world.clearTrips();
+    toast("老师重新开了一场，等老师开始", "info");
+    renderAll();
+  }
+  // 名次变化提示
+  if (G?.pk && !G.over && v.me.rank) {
+    if (PK.lastRank && v.me.rank < PK.lastRank) { toast(`🏁 冲到第 ${v.me.rank} 名！`, "good"); sfx("coin"); }
+    else if (PK.lastRank && v.me.rank > PK.lastRank) { const ahead = v.players[v.me.rank - 2]; toast(`😤 被${ahead ? esc(ahead.name) : "同学"}超过了，现在第 ${v.me.rank} 名`, "bad"); }
+    PK.lastRank = v.me.rank;
+  }
+  // 刷新界面上和排行有关的部分
+  const key = JSON.stringify([v.status, v.round, v.isHost, v.players]);
+  if (!G && PK.screen) { if (key !== PK.lastKey) renderPkScreen(); }
+  else if (G?.pk) {
+    const mini = $("#pkmini"); if (mini) mini.outerHTML = pkMini();
+    const fin = $("#pkfinal"); if (fin) fin.innerHTML = pkFinal();
+  }
+}
+function pkCountdown(v) {
+  const left = Math.max(0, v.startAt - (Date.now() + PK.offset));
+  PK.screen = "countdown";
+  G = null;
+  closeModal();
+  if (world) world.clearTrips();
+  const go = () => {
+    PK.screen = null;
+    PK.lastRank = 0;
+    newGame({ seed: v.seed, weeks: v.weeks, speed: v.speed, round: v.round });
+    splash(`<small>联网 PK · 房间 ${esc(v.code)}</small><b>🏁 开赛！</b><p>${v.count} 人同场，同一批订单，看谁净资产最高</p>`, 2600);
+    sfx("fanfare");
+  };
+  if (left < 300) { go(); return; }
+  PK.countdown = Math.ceil(left / 1000);
+  renderAll();
+  const tick = () => {
+    const l = Math.max(0, v.startAt - (Date.now() + PK.offset));
+    const n = Math.ceil(l / 1000);
+    if (n !== PK.countdown) { PK.countdown = n; sfx(n ? "click" : "deal"); const el = $("#cdn"); if (el) { el.textContent = n || "GO!"; el.classList.remove("beat"); void el.offsetWidth; el.classList.add("beat"); } }
+    if (l <= 0) go(); else setTimeout(tick, 100);
+  };
+  tick();
+}
+const medal = (i) => ["🥇", "🥈", "🥉"][i] || `<b>${i + 1}</b>`;
+function pkRows(players, max = 999) {
+  const top = Math.max(1, ...players.map((p) => Math.abs(p.net - START_CASH)));
+  return players.slice(0, max).map((p, i) => {
+    const d = p.net - START_CASH, w = Math.round((Math.abs(d) / top) * 100);
+    const ot = p.onTime + p.late ? Math.round((p.onTime / (p.onTime + p.late)) * 100) : 0;
+    return `<div class="lrow ${p.me ? "me" : ""} ${p.online ? "" : "off"}"><span class="lr">${medal(i)}</span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}${p.over ? " 🏁" : ""}</span>
+      <span class="lb"><i class="${d < 0 ? "neg" : ""}" style="width:${w}%"></i><em>${d >= 0 ? "+" : "−"}${money(Math.abs(d))}</em></span>
+      <span class="ls">交付 ${p.delivered} · 准点 ${ot}% · 第 ${p.week || 1} 周</span></div>`;
+  }).join("");
+}
+function pkMini() {
+  const v = PK.view;
+  if (!v) return `<div id="pkmini"></div>`;
+  const me = v.players.find((p) => p.me);
+  const top = v.players.slice(0, 5);
+  const extra = me && v.me.rank > 5 ? `<div class="lrow me"><span class="lr"><b>${v.me.rank}</b></span><span class="ln">${esc(me.name)}</span><span class="lb"><em>${money(me.net)}</em></span></div>` : "";
+  return `<div id="pkmini" class="pkmini"><h3>🏆 实时排行 <small>房间 ${esc(v.code)} · ${v.count} 人</small></h3>
+    <div class="myrank">我的名次 <b>${v.me.rank || "—"}</b> / ${v.count}</div>
+    ${top.map((p, i) => `<div class="lrow ${p.me ? "me" : ""}"><span class="lr">${medal(i)}</span><span class="ln">${esc(p.name)}</span><span class="lb"><em>${money(p.net)}</em></span></div>`).join("")}${extra}</div>`;
+}
+function pkFinal() {
+  const v = PK.view;
+  if (!v) return "";
+  const waiting = v.status === "running";
+  return `<div class="pkfin"><h4>🏆 联网 PK · 房间 ${esc(v.code)}　我的名次：<b>${v.me.rank || "—"}</b> / ${v.count}</h4>
+    ${waiting ? `<p class="muted sm">⏳ 还有同学在经营，排行会自动刷新；全部跑完或老师结束后出最终名次。</p>` : podium(v.players)}
+    <div class="lb-list">${pkRows(v.players, 10)}</div></div>`;
+}
+function podium(players) {
+  const t = players.slice(0, 3);
+  if (!t.length) return "";
+  const order = [1, 0, 2].filter((i) => t[i]);
+  return `<div class="podium">${order.map((i) => `<div class="pd p${i + 1}" style="animation-delay:${(2 - i) * 0.25}s"><span class="pm">${["🥇", "🥈", "🥉"][i]}</span><b>${esc(t[i].name)}</b><small>${money(t[i].net)} 元</small><div class="blk">${i + 1}</div></div>`).join("")}</div>`;
+}
+function renderPkScreen() {
+  PK.lastKey = PK.view ? JSON.stringify([PK.view.status, PK.view.round, PK.view.isHost, PK.view.players]) : "";
+  const el = $("#start");
+  el.hidden = false;
+  $("#hud").innerHTML = ""; $("#pool").innerHTML = ""; $("#jobs").innerHTML = ""; $("#hint").hidden = true;
+  const v = PK.view;
+  if (world) { world.setPhase("setup"); world.setOrders([]); world.spin(true); }
+  if (PK.screen === "join") {
+    el.innerHTML = `<div class="sbox pk"><div class="logo">🏆</div><h1>联网 PK</h1><p class="lead">全班进同一个房间：同一批订单、同时开赛、实时排行</p>
+      <div class="story">输入老师给的<b>房间号</b>（同一课时里，不同班级用不同房间号就互不干扰）。<br>老师进入后是房主，负责开始和结束比赛；学生加入后等待老师开赛。</div>
+      <div class="sf"><label>房间号<input id="pkroom" value="${esc(PK.room)}" maxlength="16" placeholder="例如 1 或 物流2401"></label></div>
+      <div class="startbtns"><button class="btn ghost" data-act="pkBack">← 返回</button><button class="btn big go" data-act="pkJoin">加入房间 →</button></div></div>`;
+    setTimeout(() => $("#pkroom")?.focus(), 50);
+    return;
+  }
+  if (PK.screen === "countdown") {
+    el.innerHTML = `<div class="countdown"><small>联网 PK · 房间 ${esc(v?.code || "")}</small><b id="cdn" class="beat">${PK.countdown}</b><p>${v?.count || 0} 人同场 · ${v?.weeks} 周 · ${v?.speed}× 速 · 准备好了吗？</p></div>`;
+    return;
+  }
+  if (PK.screen === "watch" && v) {
+    const lead = v.players[0];
+    const started = Math.max(0, Math.round(((Date.now() + PK.offset) - v.startAt) / 1000));
+    el.innerHTML = `<div class="sbox board"><h1>🏆 实时排行 <small>房间 ${esc(v.code)} · 第 ${v.round} 场 · ${v.weeks} 周 · ${v.speed}×</small></h1>
+      <p class="lead">${v.status === "running" ? `比赛进行中 · 已开赛 <span id="pkclock">${Math.floor(started / 60)} 分 ${started % 60} 秒</span> · 参赛 ${v.count} 人（在线 ${v.players.filter((p) => p.online).length}）${lead ? ` · 领先：${esc(lead.name)}` : ""}` : `比赛结束 · ${v.count} 人参赛`}</p>
+      ${v.status === "ended" ? podium(v.players) : ""}
+      <div class="lb-list big">${pkRows(v.players) || '<p class="muted">还没有学生加入</p>'}</div>
+      <div class="startbtns">${v.status === "running" ? '<button class="btn ghost" data-act="pkEnd">⏹ 结束比赛</button>' : ""}<button class="btn" data-act="pkReset">🔄 重新开一场</button></div></div>`;
+    return;
+  }
+  // 等待大厅
+  const names = (v?.players || []).map((p) => `<span class="chip2 ${p.me ? "me" : ""} ${p.online ? "" : "off"}">${esc(p.name)}</span>`).join("");
+  const host = v?.isHost;
+  el.innerHTML = `<div class="sbox pk"><div class="logo">🏁</div><h1>房间 ${esc(v?.code || PK.room)}</h1>
+    <p class="lead">${v?.status === "running" ? "比赛已经开始了——马上加入！" : host ? "你是房主（老师）：人到齐了就开赛" : "已加入，等待老师开始比赛<span class=\"dots\"></span>"}</p>
+    <div class="lobby"><b>已加入 ${v?.count || 0} 人</b><div class="chips">${names || '<span class="muted sm">还没有学生加入</span>'}</div></div>
+    ${host ? `<div class="sf"><label>局长<span class="seg">${[6, 12].map((n) => `<button class="${PK.weeks === n ? "on" : ""}" data-act="pkOpt" data-k="weeks" data-v="${n}">${n} 周<small>${n === 6 ? "约 17 分钟" : "约 34 分钟"}</small></button>`).join("")}</span></label>
+      <label>速度<span class="seg">${[1, 2, 4].map((n) => `<button class="${PK.speed === n ? "on" : ""}" data-act="pkOpt" data-k="speed" data-v="${n}">${n}×</button>`).join("")}</span></label>
+      <label class="cb"><input type="checkbox" data-act="pkPlays" ${PK.hostPlays ? "checked" : ""}> 我也参加（不勾就看大屏排行）</label></div>
+      <div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button><button class="btn big go" data-act="pkStart">🚀 开始比赛</button></div>`
+    : `<p class="muted sm">比赛规则和单人经营一样；速度由老师定，不能暂停。所有人拿到的是同一批订单，比的是最后的净资产。</p><div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button></div>`}
+  </div>`;
+}
+// 大屏上的“已开赛几分几秒”每秒走一次
+setInterval(() => {
+  const el = $("#pkclock");
+  if (!el || !PK.view) return;
+  const s = Math.max(0, Math.round((Date.now() + PK.offset - PK.view.startAt) / 1000));
+  el.textContent = `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+}, 1000);
 
 // ================= 启动 =================
 const world = createWorld($("#scene"), $("#labels"), { onPin: (id) => { if (G && !G.over) openQuote(id); } });

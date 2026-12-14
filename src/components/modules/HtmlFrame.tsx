@@ -5,6 +5,8 @@ import { useEffect, useRef, useState } from "react";
 // 包里的页面可以用 postMessage 与平台通信（见 README）：
 //   parent.postMessage({ type: "tp:score", score: 80, max: 100, detail: {...} }, "*")  上报成绩
 //   parent.postMessage({ type: "tp:complete" }, "*")                                 标记完成
+//   parent.postMessage({ type: "tp:pk", id, op, room, data }, "*")                   联网 PK（见 /api/pk），
+//     页面以当前登录用户的身份转发，结果回发 { type: "tp:pk:res", id, ok, data }；不在课时页里（如编辑预览）时回 ok: false
 export type FrameMessage =
   | { type: "tp:score"; score: number; max?: number; detail?: unknown }
   | { type: "tp:complete" };
@@ -13,10 +15,12 @@ export function HtmlFrame({
   src,
   height,
   onMessage,
+  moduleId,
 }: {
   src: string;
   height: number;
   onMessage?: (m: FrameMessage) => void;
+  moduleId?: string; // 传了才开联网 PK 转发
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -25,6 +29,8 @@ export function HtmlFrame({
   const [full, setFull] = useState<"native" | "page" | null>(null);
   const cb = useRef(onMessage);
   cb.current = onMessage;
+  const moduleIdRef = useRef(moduleId);
+  moduleIdRef.current = moduleId;
 
   useEffect(() => {
     function handler(e: MessageEvent) {
@@ -34,6 +40,22 @@ export function HtmlFrame({
       if (!d || typeof d !== "object" || typeof d.type !== "string") return;
       if (d.type === "tp:score" && typeof d.score === "number" && isFinite(d.score)) cb.current?.(d);
       if (d.type === "tp:complete") cb.current?.(d);
+      if (d.type === "tp:pk") pkRelay(d);
+    }
+    // 包在不透明来源里，只能用 "*" 回发；消息只发给这个 iframe 自己的窗口
+    function reply(msg: unknown) {
+      frame.current?.contentWindow?.postMessage(msg, "*");
+    }
+    function pkRelay(d: { id?: unknown; op?: unknown; room?: unknown; data?: unknown }) {
+      const id = d.id;
+      if (!moduleIdRef.current) { reply({ type: "tp:pk:res", id, ok: false, data: { error: "这里不能联网 PK，请从课时页面打开" } }); return; }
+      fetch("/api/pk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ moduleId: moduleIdRef.current, op: d.op, room: d.room, data: d.data }),
+      })
+        .then(async (r) => reply({ type: "tp:pk:res", id, ok: r.ok, data: await r.json().catch(() => ({ error: "服务器没有响应" })) }))
+        .catch(() => reply({ type: "tp:pk:res", id, ok: false, data: { error: "网络断了，正在重试…" } }));
     }
     window.addEventListener("message", handler);
     return () => window.removeEventListener("message", handler);

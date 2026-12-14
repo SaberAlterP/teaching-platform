@@ -278,6 +278,7 @@ function HtmlModule({
       <HtmlFrame
         src={m.packageUrl}
         height={d.height}
+        moduleId={m.id}
         onMessage={(msg) => {
           if (msg.type === "tp:complete") { onDone(); return; }
           onDone();
