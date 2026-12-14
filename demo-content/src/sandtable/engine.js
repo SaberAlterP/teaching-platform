@@ -3,7 +3,7 @@
 
 export const WEEK_H = 168; // 一周 168 游戏小时；1 倍速下 1 游戏小时 = 现实 1 秒
 export const START_CASH = 200000;
-export const FIXED = 12000; // 房租、工资、保险，每 168 小时扣一次，开局即扣第 1 周
+export const FIXED = 3000; // 房租、工资、保险，每 168 小时扣一次，开局即扣第 1 周（v6 原为 12000：每单平均毛利约 680 元，一周要 18 单才保本，学生普遍只亏不赚）
 export const LATE_RATE = 0.2; // 迟到扣报价 20%
 export const POOL_MAX = 5; // 池内最多同时挂 5 单
 export const POOL_START = 3;
@@ -250,10 +250,10 @@ export function checkParties(need, parties) {
 }
 
 // ---------- 平台成绩（v6 不设分数；为了在教学平台记一个成绩，按 v6 的评价指标折算 100 分） ----------
-// 经营 40：周均净利 −8000 元→0、＋4000 元→40；准点 25：准点率；响应 15：签单 ÷（签单＋跑单＋错过）；单证 20：每错一次 −1
+// 经营 40：周均净利 −4000 元→0、＋6000 元→40；准点 25：准点率；响应 15：签单 ÷（签单＋跑单＋错过）；单证 20：每错一次 −1
 export function platformScore(s, weeks) {
   const avg = (s.net - START_CASH) / Math.max(1, weeks);
-  const biz = Math.max(0, Math.min(40, ((avg + 8000) / 12000) * 40));
+  const biz = Math.max(0, Math.min(40, ((avg + 4000) / 10000) * 40));
   const ontime = s.delivered ? (25 * s.onTime) / s.delivered : 0;
   const offers = s.signed + s.lost + s.missed;
   const resp = offers ? (15 * s.signed) / offers : 0;

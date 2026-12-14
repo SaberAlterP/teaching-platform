@@ -69,7 +69,7 @@ function newGame(pk) {
   closeModal();
   renderAll();
   splash(`<small>${esc(G.company)}</small><b>第 1 周</b><p>🔓 ${UNLOCK[0].title}</p>`);
-  if (G.guide) setTimeout(() => toast(`开局现金 ${money(G.cash)} 元（已付第 1 周房租工资 1.2 万）。左边挑一单点「报价」，签了就直接作业、发运。钟一直在走！`, "info", 6000), 900);
+  if (G.guide) setTimeout(() => toast(`开局现金 ${money(G.cash)} 元（已付第 1 周房租工资 ${money(FIXED)} 元）。左边挑一单点「报价」，签了就直接作业、发运。钟一直在走！`, "info", 6000), 900);
 }
 const week = () => Math.min(G.weeks, Math.floor(G.t / WEEK_H) + 1);
 function clockText() {
@@ -609,7 +609,7 @@ function renderStart() {
   $("#hud").innerHTML = ""; $("#pool").innerHTML = ""; $("#jobs").innerHTML = ""; $("#hint").hidden = true;
   el.innerHTML = `<div class="sbox">
     <div class="logo">🚛🚢✈️🚆</div><h1>运输企业经营沙盘</h1><p class="lead">实时单票流 · 广西—东盟运输走廊</p>
-    <div class="story">你在南宁开了一家小运输公司，账上 <b>20 万</b>，每周房租工资 <b>1.2 万</b>。<br>客户随时来询价——<b>报价、接单、作业、发运</b>，车船在路上按小时跑，到点自动入账。<br>钟不停，账本说话。</div>
+    <div class="story">你在南宁开了一家小运输公司，账上 <b>20 万</b>，每周房租工资 <b>${money(FIXED)} 元</b>。<br>客户随时来询价——<b>报价、接单、作业、发运</b>，车船在路上按小时跑，到点自动入账。<br>钟不停，账本说话。</div>
     <div class="flow">${[["📞", "来单询价"], ["💬", "报价成交"], ["🧩", "工序单证"], ["🚀", "发运在途"], ["💰", "到达入账"]].map(([i, t]) => `<div><span>${i}</span>${t}</div>`).join('<i>→</i>')}</div>
     <div class="unl">${UNLOCK.map((u) => `<div><b>第 ${u.week} 周${u.week === 4 ? "起" : ""}</b>${u.lines.map((l) => LINES[l].icon).join("")} ${u.title}</div>`).join("")}</div>
     <div class="sf"><label>公司名称<input data-s="company" value="${esc(setup.company)}" placeholder="我的运输公司" maxlength="12"></label>
