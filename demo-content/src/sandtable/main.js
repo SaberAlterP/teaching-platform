@@ -859,8 +859,9 @@ function pkCountdown(v) {
 }
 const medal = (i) => ["🥇", "🥈", "🥉"][i] || `<b>${i + 1}</b>`;
 function pkRows(players, max = 999) {
-  const top = Math.max(1, ...players.map((p) => Math.abs(p.net - START_CASH)));
+  const top = Math.max(1, ...players.filter((p) => p.week).map((p) => Math.abs(p.net - START_CASH)));
   return players.slice(0, max).map((p, i) => {
+    if (!p.week) return `<div class="lrow ${p.me ? "me" : ""} ${p.online ? "" : "off"}"><span class="lr">${medal(i)}</span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}</span><span class="lb"><em class="muted">等待数据…</em></span><span class="ls">${p.online ? "在线" : "离线"}</span></div>`;
     const d = p.net - START_CASH, w = Math.round((Math.abs(d) / top) * 100);
     const ot = p.onTime + p.late ? Math.round((p.onTime / (p.onTime + p.late)) * 100) : 0;
     return `<div class="lrow ${p.me ? "me" : ""} ${p.online ? "" : "off"}"><span class="lr">${medal(i)}</span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}${p.over ? " 🏁" : ""}</span>
