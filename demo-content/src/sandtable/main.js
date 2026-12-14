@@ -93,12 +93,18 @@ function seeded(key) {
   };
 }
 const orderRng = (n) => (G.pk ? seeded(`${G.pk.seed}:o${n}`) : Math.random);
+// 来单按“排期”走：第 n 张单的排期时间＝上一张排期＋间隔，跟玩家什么时候腾出池子无关。
+// 订单内容按排期时间生成（解锁哪些业务看排期在第几周），所以联网比赛里第 n 张单人人一样；
+// 池子满了就等，进池时才开始倒计时。
 function nextGap() {
   const r = G.pk ? seeded(`${G.pk.seed}:g${G.seq}`)() : Math.random();
-  return G.t + NEXT_MIN + r * (NEXT_MAX - NEXT_MIN);
+  return G.nextAt + NEXT_MIN + r * (NEXT_MAX - NEXT_MIN);
 }
 function addOrder(quiet) {
-  const o = genOrder(orderRng(G.seq + 1), G.t, week(), ++G.seq);
+  const at = G.seq < POOL_START ? 0 : G.nextAt;
+  const o = genOrder(orderRng(G.seq + 1), at, Math.min(G.weeks, Math.floor(at / WEEK_H) + 1), ++G.seq);
+  o.created = G.t;
+  o.deadlineT = G.t + o.limitH;
   G.orders.push(o);
   if (!quiet) { sfx("order"); if (world) world.pulseAt(o.from, 0x60a5fa, 0.6); }
   return o;
