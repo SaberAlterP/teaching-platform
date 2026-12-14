@@ -15,6 +15,7 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const shuffle = (a) => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 const DAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const START_HOUR = 8; // 开局是周一早上 8 点
+const SLOW = 0.1; // 办单（报价、作业窗开着）时的时间倍率
 
 // ================= 声音（WebAudio 合成，不用素材文件） =================
 let actx = null, muted = false;
@@ -92,7 +93,11 @@ function loop(now) {
   // 现金数字滚动
   if (G.shownCash !== G.cash) { G.shownCash += (G.cash - G.shownCash) * Math.min(1, real * 8); if (Math.abs(G.cash - G.shownCash) < 1) G.shownCash = G.cash; const el = $("#cash"); if (el) el.textContent = money(G.shownCash); }
   if (G.over || G.paused) return;
-  G.t += real * G.speed * turbo; // 1 倍速：1 游戏小时 = 现实 1 秒
+  // 1 倍速：1 游戏小时 = 现实 1 秒。开着报价或作业窗时时间放慢到 1/10（v6 原设计钟不停，
+  // 但走完一单工序单证要几十秒＝几十个游戏小时，几乎单单迟到；放慢后钟仍在走、车仍在跑）
+  const busy = !!(quoting || working);
+  G.t += real * G.speed * turbo * (busy ? SLOW : 1);
+  if (busy !== G.busy) { G.busy = busy; const c = $("#slow"); if (c) c.hidden = !busy; }
   const end = G.weeks * WEEK_H;
   if (G.t >= end) G.t = end;
   // 来单：每 2～6 小时一单，池内最多 5 单
@@ -280,7 +285,7 @@ function renderJob(anim) {
         <label>持单人<select data-f="holder" data-d="${d}"><option value="">选择…</option>${PARTIES.map((x) => `<option ${j.parties[d]?.holder === x ? "selected" : ""}>${x}</option>`).join("")}</select></label></div>`).join("")}
       <div class="foot"><button class="btn" data-act="parties">核对签发 →</button></div>`;
   } else {
-    body = `<div class="ready"><div class="big">🚀</div><p>工序、单证、签发全部完成，货已装好。</p>
+    body = `<div class="ready"><div class="rocket">🚀</div><p>工序、单证、签发全部完成，货已装好。</p>
       <p>发运就扣运输成本 <b>${money(j.cost)} 元</b>，${j.hours} 小时后到${o.to}。${lateNow ? `<br><em>⏰ 现在发也会迟到（只剩 ${Math.max(0, left)} 小时），迟到扣报价 20%。</em>` : ""}</p>
       <button class="btn big go" data-act="depart">🚀 发运！</button></div>`;
   }
@@ -474,7 +479,7 @@ function renderHud() {
   const marks = UNLOCK.filter((u) => u.week <= G.weeks).map((u) => `<i style="left:${((u.week - 1) / G.weeks) * 100}%" title="第 ${u.week} 周开放：${u.title}">${LINES[u.lines[0]].icon}</i>`).join("");
   const sunUp = hourOfDay() >= 6 && hourOfDay() < 18;
   return `<div class="co"><b>${esc(G.company)}</b><small>${rk.icon} ${rk.name}</small></div>
-    <div class="clock"><span id="sun">${sunUp ? "☀️" : "🌙"}</span><div><b>第 ${w} 周 · <span id="clk">${clockText()}</span></b><div class="wbar"><span id="wprog" style="width:${(G.t / (G.weeks * WEEK_H)) * 100}%"></span>${marks}</div></div></div>
+    <div class="clock"><span id="sun">${sunUp ? "☀️" : "🌙"}</span><div><b>第 ${w} 周 · <span id="clk">${clockText()}</span></b><span id="slow" class="slow" ${G.busy ? "" : "hidden"} title="开着报价或作业窗口时，时间放慢到 1/10">🐢 办单中·时间放慢</span><div class="wbar"><span id="wprog" style="width:${(G.t / (G.weeks * WEEK_H)) * 100}%"></span>${marks}</div></div></div>
     <div class="kpi cashk"><small>现金</small><b id="cash">${money(G.shownCash)}</b></div>
     <div class="kpi"><small>在途</small><b>${G.jobs.filter((j) => j.stage === "transit").length}</b></div>
     <div class="kpi"><small>交付 / 签单</small><b>${s.delivered} / ${s.signed}</b></div>
