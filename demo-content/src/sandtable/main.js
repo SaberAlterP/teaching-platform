@@ -756,8 +756,16 @@ window.addEventListener("message", (e) => {
   const r = pkPending.get(d.id);
   if (r) { pkPending.delete(d.id); r(d); }
 });
-// 开局时探一下：平台转发得回来就说明能联网
-pkCall("state").then((r) => { PK.avail = !r.timeout && window.parent !== window; if (!G && !PK.screen) renderAll(); });
+// 探一下平台能不能转发：要等 3D 沙盘建好再探（建场景会卡住页面几秒，慢电脑上会误判超时），探不通就隔几秒再试
+function pkProbe() {
+  if (window.parent === window) { PK.avail = false; return; }
+  pkCall("state").then((r) => {
+    const was = PK.avail;
+    PK.avail = !r.timeout;
+    if (was !== PK.avail && !G && !PK.screen) renderAll();
+    if (!PK.avail) setTimeout(pkProbe, 5000);
+  });
+}
 
 async function pkJoin() {
   PK.room = (PK.room || "1").trim() || "1";
@@ -941,3 +949,4 @@ if (!world) document.body.classList.add("no3d");
 window.__sandtable = { state: () => G, turbo: (k) => { turbo = k; }, CHAINS, DOC_REQ, DOCS };
 renderAll();
 requestAnimationFrame(loop);
+setTimeout(pkProbe, 300);
