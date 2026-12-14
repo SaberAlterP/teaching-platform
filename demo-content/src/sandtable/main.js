@@ -515,6 +515,7 @@ function renderHud() {
     ${G.pk ? `<div class="speed"><button class="on" title="联网比赛：速度由老师统一设定，不能暂停">🏆 PK · ${G.speed}×</button></div>` : `<div class="speed">${[0, 1, 2, 4].map((k) => `<button class="${(k === 0 ? G.paused : !G.paused && G.speed === k) ? "on" : ""}" data-act="speed" data-k="${k}">${k === 0 ? "⏸" : "▶" + (k > 1 ? "▶".repeat(k === 4 ? 2 : 1) : "") + " " + k + "×"}</button>`).join("")}</div>`}
     <button class="hb" data-act="board">📊 看板</button>
     <button class="hb" data-act="view" data-v="overview" title="全景">🌏</button>
+    <button class="hb" data-act="gfx" title="画质：机房电脑卡就切低画质，再卡就关闭 3D">${GFX_LABEL[gfxNow()]}</button>
     <button class="hb" data-act="mute" title="声音">${muted ? "🔇" : "🔊"}</button>`;
 }
 function renderPool() {
@@ -614,6 +615,7 @@ function renderStart() {
     <div class="unl">${UNLOCK.map((u) => `<div><b>第 ${u.week} 周${u.week === 4 ? "起" : ""}</b>${u.lines.map((l) => LINES[l].icon).join("")} ${u.title}</div>`).join("")}</div>
     <div class="sf"><label>公司名称<input data-s="company" value="${esc(setup.company)}" placeholder="我的运输公司" maxlength="12"></label>
       <label>局长<span class="seg">${[6, 12].map((n) => `<button class="${+setup.weeks === n ? "on" : ""}" data-act="weeks" data-n="${n}">${n} 周<small>${n === 6 ? "约 17 分钟" : "约 34 分钟"}</small></button>`).join("")}</span></label>
+      <label>画质<span class="seg">${[["auto", "自动"], ["high", "高"], ["low", "低"], ["off", "关 3D"]].map(([k, t]) => `<button class="${gfxMode === k ? "on" : ""}" data-act="gfxSet" data-v="${k}">${t}</button>`).join("")}</span></label>
       <label class="cb"><input type="checkbox" data-s="guide" ${setup.guide ? "checked" : ""}> 新手提示</label></div>
     <div class="startbtns"><button class="btn big go" data-act="start">开始经营 →</button>
       <button class="btn big pkb" data-act="pkOpen" ${PK.avail ? "" : "disabled"}>🏆 联网 PK</button></div>
@@ -703,6 +705,8 @@ document.addEventListener("click", (e) => {
     case "board": openBoard(); break;
     case "view": if (world) { world.spin(false); world.view(t.dataset.v); } break;
     case "mute": muted = !muted; renderAll(); break;
+    case "gfx": { const next = { high: "low", low: "off", off: "high" }[gfxNow()]; setGfx(next); toast(`画质：${GFX_NAME[next]}`, "info"); renderAll(); break; }
+    case "gfxSet": setGfx(t.dataset.v); renderAll(); break;
     case "closeModal": closeModal(); break;
     case "csv": {
       const a2 = document.createElement("a");
@@ -950,9 +954,33 @@ setInterval(() => {
   el.textContent = `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
 }, 1000);
 
+// ================= 画质 =================
+// 机房电脑显卡弱：自动模式下开局测几秒帧率，太低就切低画质。选过的画质尽量记住（平台的沙箱里存不了，就每次重新测）
+const GFX_LABEL = { high: "🖥️ 高画质", low: "🖥️ 低画质", off: "🖥️ 3D 已关" };
+const GFX_NAME = { high: "高画质", low: "低画质（降分辨率、关阴影、去树木）", off: "关闭 3D（只用面板，规则不变）" };
+let gfxMode = (() => { try { return localStorage.getItem("sandtable.gfx") || "auto"; } catch { return "auto"; } })();
+const gfxNow = () => world?.quality() || "off";
+function setGfx(mode) {
+  gfxMode = mode;
+  try { localStorage.setItem("sandtable.gfx", mode); } catch { /* 沙箱里不能存 */ }
+  if (world) world.setQuality(mode === "auto" ? "high" : mode);
+  if (mode === "auto") setTimeout(autoGfx, 3500);
+}
+function autoGfx() {
+  if (!world || gfxMode !== "auto" || world.quality() !== "high") return;
+  if (world.fps() < 25) {
+    world.setQuality("low");
+    toast(`这台电脑画面比较卡（约 ${Math.round(world.fps())} 帧/秒），已自动切到低画质；右上角“画质”按钮可以再改`, "info", 6000);
+    renderAll();
+    // 低画质还是很卡，就提示可以关掉 3D
+    setTimeout(() => { if (world.quality() === "low" && world.fps() < 12) toast("还是卡的话，点右上角“画质”再点一次可以关闭 3D，只用面板玩，规则完全一样", "info", 7000); }, 5000);
+  }
+}
+
 // ================= 启动 =================
 const world = createWorld($("#scene"), $("#labels"), { onPin: (id) => { if (G && !G.over) openQuote(id); } });
 if (!world) document.body.classList.add("no3d");
+else { world.setQuality(gfxMode === "auto" ? "high" : gfxMode); if (gfxMode === "auto") setTimeout(autoGfx, 4000); }
 // 调试与自动化测试用
 window.__sandtable = { state: () => G, turbo: (k) => { turbo = k; }, CHAINS, DOC_REQ, DOCS };
 renderAll();

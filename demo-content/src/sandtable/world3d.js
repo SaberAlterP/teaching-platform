@@ -280,6 +280,7 @@ export function createWorld(host, labelHost, { onPin } = {}) {
   const wp = wg.attributes.position, wBase = Float32Array.from(wp.array);
 
   // ---- 喀斯特峰林与树 ----
+  let treeMesh = null;
   const rng = (() => { let s = 99; return () => ((s = (s * 16807) % 2147483647) / 2147483647); })();
   {
     const prof = [];
@@ -303,6 +304,7 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     scene.add(karst);
     const treeG = new THREE.ConeGeometry(0.38, 1.1, 6); treeG.translate(0, 0.55, 0);
     const trees = new THREE.InstancedMesh(treeG, mat(0x2f6b3a), 650);
+    treeMesh = trees;
     n = 0;
     for (let tries = 0; tries < 9000 && n < 650; tries++) {
       const x = -125 + rng() * 250, z = -105 + rng() * 245;
@@ -785,11 +787,33 @@ export function createWorld(host, labelHost, { onPin } = {}) {
   window.addEventListener("resize", resize);
   resize();
   const cTmp = new THREE.Color();
+  // ---------- 画质：high 高画质；low 低画质（降分辨率、关阴影、去树和云、海面不动、30 帧）；off 关闭 3D ----------
+  let quality = "high", frames = 0, fps = 60, fpsAt = performance.now();
+  function setQuality(q) {
+    if (!["high", "low", "off"].includes(q) || q === quality) return;
+    const shadowsWere = renderer.shadowMap.enabled;
+    quality = q;
+    const high = q === "high";
+    renderer.setPixelRatio(high ? Math.min(1.75, window.devicePixelRatio || 1) : 0.7);
+    renderer.shadowMap.enabled = high;
+    sun.castShadow = high;
+    if (shadowsWere !== high) scene.traverse((o) => { if (o.material) for (const m of [].concat(o.material)) m.needsUpdate = true; });
+    if (treeMesh) treeMesh.visible = high;
+    for (const c of clouds) c.visible = high;
+    host.style.visibility = q === "off" ? "hidden" : "";
+    labelHost.style.visibility = q === "off" ? "hidden" : "";
+    frames = 0; fpsAt = performance.now();
+    resize();
+  }
   function frame(now) {
     if (!running) return;
     requestAnimationFrame(frame);
-    if (document.hidden) return;
+    if (document.hidden || quality === "off") return;
+    // 低画质最多每秒 30 帧
+    if (quality === "low" && now - last < 31) return;
     const dt = Math.min(0.05, (now - last) / 1000);
+    frames++;
+    if (now - fpsAt >= 1000) { fps = (frames * 1000) / (now - fpsAt); frames = 0; fpsAt = now; }
     last = now;
     const t = now / 1000;
     // 镜头飞行
@@ -819,10 +843,12 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     night += (skyTo.night - night) * k;
     cityMat.emissiveIntensity = night * 0.9;
     // 海浪
-    const arr = wp.array;
-    for (let i = 0; i < wp.count; i++) { const x = wBase[i * 3], z = wBase[i * 3 + 2]; arr[i * 3 + 1] = Math.sin(x * 0.18 + t * 1.1) * 0.12 + Math.cos(z * 0.21 + t * 0.9) * 0.1; }
-    wp.needsUpdate = true;
-    if (Math.floor(t * 10) % 3 === 0) wg.computeVertexNormals();
+    if (quality === "high") {
+      const arr = wp.array;
+      for (let i = 0; i < wp.count; i++) { const x = wBase[i * 3], z = wBase[i * 3 + 2]; arr[i * 3 + 1] = Math.sin(x * 0.18 + t * 1.1) * 0.12 + Math.cos(z * 0.21 + t * 0.9) * 0.1; }
+      wp.needsUpdate = true;
+      if (Math.floor(t * 10) % 3 === 0) wg.computeVertexNormals();
+    }
     // 云、旗、资质楼长出来
     for (const c of clouds) { c.position.x += c.userData.v * dt; if (c.position.x > 150) c.position.x = -150; }
     const fp = flag.geometry.attributes.position;
@@ -852,6 +878,7 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     setPhase, setClock, setInset, setPolicy, setQuals, setUnlocked, setCompany, setYardInfo, setOrders, highlightLane, focusLane,
     view: (name) => VIEWS[name]?.(), flyTo, dispatch, setTripProgress, finishTrip, clearTrips, popAt, pulseAt,
     spin: (on) => { autoSpin = on; },
+    setQuality, quality: () => quality, fps: () => fps,
     routeIds,
   };
 }
