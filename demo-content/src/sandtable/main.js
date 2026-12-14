@@ -830,7 +830,8 @@ function applyView(v) {
   if (!G && PK.screen) { if (key !== PK.lastKey) renderPkScreen(); }
   else if (G?.pk) {
     const mini = $("#pkmini"); if (mini) mini.outerHTML = pkMini();
-    const fin = $("#pkfinal"); if (fin) fin.innerHTML = pkFinal();
+    // 只在名单、名次有变化时重画，否则领奖台的升起动画每 2 秒就重播一次
+    const fin = $("#pkfinal"); if (fin && key !== PK.finKey) { PK.finKey = key; fin.innerHTML = pkFinal(); }
   }
 }
 function pkCountdown(v) {
