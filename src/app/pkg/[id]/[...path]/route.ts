@@ -1,5 +1,6 @@
 import fs from "fs";
 import { Readable } from "stream";
+import zlib from "zlib";
 import { assetDir, guessMime, safeJoin } from "@/lib/storage";
 
 // HTML 包静态文件。
@@ -26,15 +27,48 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   };
   if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: common });
 
+  const mime = guessMime(file);
+  const security = {
+    // 即使有人直接打开这个地址，页面也被强制隔离
+    "Content-Security-Policy": "sandbox allow-scripts allow-pointer-lock allow-popups allow-forms allow-modals allow-downloads",
+    "X-Content-Type-Options": "nosniff",
+  };
+  // 文本类文件压缩后再发：一个 3D 单文件包 700 多 KB，gzip 后约 200 KB，全班同时打开时省带宽
+  if (/text|javascript|json|svg|xml/.test(mime) && stat.size > 1024 && stat.size <= GZ_MAX_FILE && /\bgzip\b/.test(req.headers.get("accept-encoding") || "")) {
+    const gz = await gzipCached(file, etag);
+    return new Response(new Uint8Array(gz), {
+      headers: { ...common, ...security, "Content-Type": mime, "Content-Encoding": "gzip", "Content-Length": String(gz.length), Vary: "Accept-Encoding" },
+    });
+  }
+
   const stream = Readable.toWeb(fs.createReadStream(file)) as ReadableStream;
   return new Response(stream, {
     headers: {
       ...common,
-      "Content-Type": guessMime(file),
+      "Content-Type": mime,
       "Content-Length": String(stat.size),
-      // 即使有人直接打开这个地址，页面也被强制隔离
-      "Content-Security-Policy": "sandbox allow-scripts allow-pointer-lock allow-popups allow-forms allow-modals allow-downloads",
-      "X-Content-Type-Options": "nosniff",
+      ...security,
     },
   });
+}
+
+// 压缩结果放内存里，同一个文件只压一次（文件内容不变，按 etag 区分）。总量超过上限就丢掉最早的。
+const GZ_MAX_FILE = 8 * 1024 * 1024;
+const GZ_CACHE_BYTES = 48 * 1024 * 1024;
+const gzCache = new Map<string, Buffer>();
+let gzBytes = 0;
+async function gzipCached(file: string, etag: string): Promise<Buffer> {
+  const key = file + etag;
+  const hit = gzCache.get(key);
+  if (hit) return hit;
+  const raw = await fs.promises.readFile(file);
+  const gz = await new Promise<Buffer>((ok, bad) => zlib.gzip(raw, { level: 6 }, (e, out) => (e ? bad(e) : ok(out))));
+  gzCache.set(key, gz);
+  gzBytes += gz.length;
+  for (const [k, v] of gzCache) {
+    if (gzBytes <= GZ_CACHE_BYTES) break;
+    gzCache.delete(k);
+    gzBytes -= v.length;
+  }
+  return gz;
 }
