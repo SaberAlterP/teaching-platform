@@ -85,7 +85,7 @@ await q("insert into modules (id, lesson_id, \"order\", type, title, data) value
   id(), L2, { markdown: "## 本讲内容准备中\n\n- 固定成本与变动成本\n- 运价的构成\n- 案例：一票货的完整报价" },
 ]);
 await q("insert into modules (id, lesson_id, \"order\", type, title, data) values ($1,$2,1,'HTML',$3,$4)", [
-  id(), L2, "实训：运输企业经营沙盘", { assetId: sandtable, height: 760, scored: true, maxScore: 100, note: "全班开局时“局号”填同一个数，订单和事件就一样，方便排名。体验局 3 周约 40 分钟。" },
+  id(), L2, "实训：运输企业经营沙盘", { assetId: sandtable, height: 760, scored: true, maxScore: 100, note: "实时经营：时钟一直走，客户随时来询价。6 周一局约 17 分钟，可先用 4 倍速练手再正式开局。" },
 ]);
 
 console.log(`✓ 教师账号：${username} / ${password}（首次登录需修改密码）`);

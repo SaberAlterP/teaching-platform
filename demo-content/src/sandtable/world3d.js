@@ -16,6 +16,7 @@ export const POS = {
 };
 const YARD = [7, -15]; // 南宁车场（公司总部）
 const NN_AIR = [-10, -18]; // 南宁吴圩机场
+const GZ_AIR = [66, -13]; // 广州白云机场
 const BKK_AIR = [-58, 62];
 const LAND = [
   [-130, -110], [130, -110], [130, -8], [96, -4], [80, 0], [66, 2], [56, 4], [46, 8], [34, 10], [24, 14], [14, 18], [6, 17], [-2, 18], [-10, 20],
@@ -29,18 +30,18 @@ const ROUTES = {
   road_NN_GZ: { kind: "road", pts: [[0, -8], [14, -11], [30, -6], [44, -6], [58, -4]] },
   road_NN_BB: { kind: "road", pts: [[0, -8], [3, 2], [10, 13]] },
   road_NN_HN: { kind: "road", pts: [[0, -8], [-8, -3], [-14, 3], [-24, 10]] },
-  road_CD_BB: { kind: "road", pts: [[-78, -78], [-62, -64], [-44, -46], [-24, -30], [-8, -16], [0, -8], [3, 2], [10, 13]] },
-  rail_CD_BB: { kind: "rail", pts: [[-80, -74], [-66, -50], [-46, -32], [-26, -19], [-10, -12], [4, -4], [12, 6], [14, 12]] },
+  rail_NN_CD: { kind: "rail", pts: [[2, -10], [-10, -14], [-26, -21], [-46, -34], [-66, -52], [-78, -72]] },
   sea_BB_HCM: { kind: "sea", pts: [[10, 19], [14, 32], [18, 52], [16, 72], [8, 90], [-8, 103], [-22, 101]] },
-  sea_BB_SIN: { kind: "sea", pts: [[11, 19], [17, 36], [25, 62], [22, 90], [10, 112], [-6, 124], [-19, 129]] },
-  air_NN_BKK: { kind: "air", pts: [NN_AIR, BKK_AIR], peak: 26 },
-  air_CD_SIN: { kind: "air", pts: [[-74, -74], [-24, 126]], peak: 42 },
+  sea_BB_SG: { kind: "sea", pts: [[11, 19], [17, 36], [25, 62], [22, 90], [10, 112], [-6, 124], [-19, 129]] },
+  air_GZ_BKK: { kind: "air", pts: [GZ_AIR, BKK_AIR], peak: 34 },
 };
-// 每条车道（engine 的 lane）在 3D 里怎么走
+// 每条线路（engine 的 lane）在 3D 里怎么走；多式联运＝公路段＋海运段
 const LANE_ROUTE = {
-  NN_GZ: ["road_NN_GZ"], NN_BB: ["road_NN_BB"], NN_HN: ["road_NN_HN"], BB_HCM: ["sea_BB_HCM"], BB_SIN: ["sea_BB_SIN"],
-  NN_BKK: ["air_NN_BKK"], CD_BB: ["rail_CD_BB"], CD_SIN: ["rail_CD_BB", "sea_BB_SIN"],
+  NN_GZ: ["road_NN_GZ"], NN_BB: ["road_NN_BB"], NN_HN: ["road_NN_HN"], BB_HCM: ["sea_BB_HCM"], BB_SG: ["sea_BB_SG"],
+  GZ_BKK: ["air_GZ_BKK"], NN_CD: ["rail_NN_CD"], MM_DOOR: ["road_NN_BB", "sea_BB_HCM"],
 };
+// 线路属于哪类业务（还没开放的业务，线路画成虚影）
+const ROUTE_LINES = { road_NN_GZ: ["FTL", "LTL"], road_NN_BB: ["FTL", "LTL", "MM"], road_NN_HN: ["FTL"], rail_NN_CD: ["RAIL"], sea_BB_HCM: ["FCL", "LCL", "MM"], sea_BB_SG: ["FCL", "LCL"], air_GZ_BKK: ["AIR"] };
 
 // ---------- 几何工具 ----------
 function inPoly(x, z, poly) {
@@ -81,7 +82,7 @@ function routeDist(x, z) {
 }
 function nodeDist(x, z) {
   let d = Infinity;
-  for (const p of [...Object.values(POS), YARD, NN_AIR, BKK_AIR]) d = Math.min(d, Math.hypot(x - p[0], z - p[1]));
+  for (const p of [...Object.values(POS), YARD, NN_AIR, GZ_AIR, BKK_AIR]) d = Math.min(d, Math.hypot(x - p[0], z - p[1]));
   return d;
 }
 // 地形高度（地形网格、道路、建筑都用它）
@@ -454,6 +455,7 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     return place(g, pt, ry);
   };
   airport(NN_AIR, 0.5);
+  airport(GZ_AIR, 0.2);
   airport(BKK_AIR, -0.7);
   // 港口：北部湾港、胡志明、新加坡
   const jamShips = [];
@@ -483,7 +485,7 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     place(g, [-76, -70], 0.6);
   }
   // 友谊关
-  const border = place(gate(0xef4444), [-12.6, 1.6], -0.7, 0);
+  place(gate(0xef4444), [-12.6, 1.6], -0.7, 0);
   // 云
   const clouds = [];
   for (let i = 0; i < 14; i++) {
@@ -543,10 +545,11 @@ export function createWorld(host, labelHost, { onPin } = {}) {
           el.addEventListener("mouseenter", () => highlightLane(L.lane));
           el.addEventListener("mouseleave", () => highlightLane(null));
           L = addLabel(el, () => L.pos, { bob: i * 0.7 });
+          L.born = performance.now();
           pins.set(o.id, L);
         }
         L.pos = pos; L.lane = o.lane;
-        L.el.className = `w-pin ${o.state || ""}`;
+        L.el.className = `w-pin ${o.state || ""}${performance.now() - L.born < 900 ? " born" : ""}`;
         L.el.innerHTML = `<span class="e">${o.emoji}</span><span class="t">${o.to}${o.tag ? `<i>${o.tag}</i>` : ""}</span>`;
         L.el.title = o.title || "";
       });
@@ -564,8 +567,7 @@ export function createWorld(host, labelHost, { onPin } = {}) {
       scene.add(tube); hiMeshes.push(tube);
     }
   }
-  function routeIds(lane, route) {
-    if (lane === "CD_SIN") return route === "AIRALL" ? ["air_CD_SIN"] : route === "ROADSEA" ? ["road_CD_BB", "sea_BB_SIN"] : ["rail_CD_BB", "sea_BB_SIN"];
+  function routeIds(lane) {
     return LANE_ROUTE[lane] || [];
   }
 
@@ -591,16 +593,14 @@ export function createWorld(host, labelHost, { onPin } = {}) {
   };
   controls.addEventListener("start", () => { fly = null; });
 
-  // ---------- 车辆调度 ----------
+  // ---------- 车辆调度：位置由游戏时间决定（进度 0～1） ----------
   const trips = new Map();
-  const SPEED = { road: 13, rail: 17, sea: 15, air: 32 };
-  let speedMul = 1;
   function vehicleFor(kind, opts) {
     if (kind === "road") {
       const g = new THREE.Group();
       const n = Math.min(3, opts.n || 1);
       for (let i = 0; i < n; i++) {
-        const t = facingZ(truck({ text: opts.text || "整车专线", brand: "#2f6fed", reefer: !!opts.cold }), opts.small ? 0.22 : 0.3);
+        const t = facingZ(truck({ text: opts.text || "整车专线", brand: "#2f6fed", reefer: !!opts.cold }), opts.small ? 0.24 : 0.32);
         if (opts.small) t.scale.z *= 0.65;
         t.userData.lag = i * 4.2;
         g.add(t);
@@ -610,13 +610,12 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     }
     if (kind === "rail") {
       const g = new THREE.Group();
-      for (let i = 0; i < 6; i++) { const c = trainCar(i === 0 ? "loco" : i); c.userData.lag = i * 3.4; g.add(c); }
+      for (let i = 0; i < 7; i++) { const c = trainCar(i === 0 ? "loco" : i); c.userData.lag = i * 3.4; g.add(c); }
       g.userData.multi = true;
       return g;
     }
-    if (kind === "sea") { const s = shipModel({ boxes: opts.boxes || 10 }); return s; }
-    const p = facingZ(aircraft({ lite: true, tail: 0x2f6fed }), 0.11);
-    return p;
+    if (kind === "sea") return shipModel({ boxes: opts.boxes || 10 });
+    return facingZ(aircraft({ lite: true, tail: 0x2f6fed }), 0.13);
   }
   // 沿曲线摆放（multi：多辆车/多节车厢按距离错开）
   const _p = new THREE.Vector3(), _q = new THREE.Vector3(), _a = new THREE.Vector3(), _b = new THREE.Vector3();
@@ -635,35 +634,53 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     };
     if (obj.userData.multi) {
       obj.position.set(0, 0, 0); obj.rotation.set(0, 0, 0);
-      for (const c of obj.children) put(c, dist - c.userData.lag);
+      for (const c of obj.children) put(c, Math.max(0, dist - c.userData.lag));
     } else put(obj, dist);
   }
-  function dispatch(id, legs, { pauseAt = null, onPause, onArrive, label = "", delay = 0 } = {}) {
+  function dispatch(id, lane, opts = {}, label = "") {
     clearTrip(id);
-    const trip = { id, legs: [], leg: 0, dist: 0, paused: false, wait: 0, delay, pauseAt, onPause, onArrive, done: false };
+    const trip = { id, legs: [], p: 0, done: false };
     let total = 0;
-    for (const L of legs) {
-      const ids = L.routes;
-      for (const rid of ids) {
-        const curve = curves[rid], len = curve.getLength(), kind = ROUTES[rid].kind;
-        const obj = vehicleFor(kind, L);
-        obj.visible = false;
-        scene.add(obj);
-        trip.legs.push({ curve, len, kind, obj });
-        total += len;
-      }
+    for (const rid of routeIds(lane)) {
+      const curve = curves[rid], len = curve.getLength(), kind = ROUTES[rid].kind;
+      const obj = vehicleFor(kind, opts);
+      obj.visible = false;
+      scene.add(obj);
+      trip.legs.push({ curve, len, kind, obj, start: total });
+      total += len;
     }
+    if (!trip.legs.length) return false;
     trip.total = total;
-    if (legs[0]?.own && parked[legs[0].own]) { parked[legs[0].own].visible = false; trip.own = legs[0].own; }
     const el = document.createElement("div");
     el.className = "w-tag";
     el.textContent = label;
-    trip.tag = addLabel(el, () => { const L = trip.legs[Math.min(trip.leg, trip.legs.length - 1)]; const o = L.obj.userData.multi ? L.obj.children[0] : L.obj; return _tagV.copy(o.position).setY(o.position.y + (L.kind === "air" ? 3 : 3.2)); });
-    trip.tag.el.addEventListener("click", () => { const L = trip.legs[trip.leg]; const o = L?.obj.userData.multi ? L.obj.children[0] : L?.obj; if (o) flyTo(o.position.x, o.position.z, 45); });
+    trip.tag = addLabel(el, () => { const o = trip.cur?.obj.userData.multi ? trip.cur.obj.children[0] : trip.cur?.obj; return o ? _tagV.copy(o.position).setY(o.position.y + (trip.cur.kind === "air" ? 3 : 3.4)) : null; });
+    trip.tag.el.addEventListener("click", () => { const o = trip.cur?.obj.userData.multi ? trip.cur.obj.children[0] : trip.cur?.obj; if (o) flyTo(o.position.x, o.position.z, 45); });
     trips.set(id, trip);
+    setTripProgress(id, 0);
     return true;
   }
   const _tagV = new THREE.Vector3();
+  function setTripProgress(id, p) {
+    const t = trips.get(id);
+    if (!t || t.done) return;
+    t.p = Math.max(0, Math.min(1, p));
+    const d = t.p * t.total;
+    let cur = t.legs[t.legs.length - 1];
+    for (const L of t.legs) if (d >= L.start && d <= L.start + L.len) { cur = L; break; }
+    for (const L of t.legs) L.obj.visible = L === cur;
+    t.cur = cur;
+    placeOn(cur.obj, cur.curve, d - cur.start, cur.len, cur.kind);
+  }
+  function finishTrip(id, text, cls = "ok") {
+    const t = trips.get(id);
+    if (!t) return;
+    setTripProgress(id, 1);
+    t.done = true;
+    t.tag.el.textContent = text;
+    t.tag.el.className = "w-tag " + cls;
+    setTimeout(() => clearTrip(id), 5000);
+  }
   function clearTrip(id) {
     const t = trips.get(id);
     if (!t) return;
@@ -671,51 +688,8 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     removeLabel(t.tag);
     trips.delete(id);
   }
-  function resume(id, { delay = 0 } = {}) {
-    const t = trips.get(id);
-    if (!t) return;
-    t.paused = false; t.wait = delay; t.pauseAt = null;
-    t.tag.el.classList.remove("alert");
-  }
-  function setTag(id, text, cls = "") {
-    const t = trips.get(id);
-    if (!t) return;
-    t.tag.el.textContent = text;
-    t.tag.el.className = "w-tag " + cls;
-  }
-  function stepTrips(dt) {
-    for (const t of trips.values()) {
-      if (t.done) continue;
-      if (t.delay > 0) { t.delay -= dt; continue; }
-      const L = t.legs[t.leg];
-      L.obj.visible = true;
-      if (t.paused) continue;
-      if (t.wait > 0) { t.wait -= dt; continue; }
-      const extra = L.obj.userData.multi ? (L.obj.children.at(-1).userData.lag || 0) : 0;
-      t.dist += SPEED[L.kind] * dt * speedMul;
-      const before = t.legs.slice(0, t.leg).reduce((a, x) => a + x.len, 0);
-      // 走到一半出事件：停车等处置
-      if (t.pauseAt != null && before + t.dist >= t.total * t.pauseAt && !t.pausedOnce) {
-        t.pausedOnce = true; t.paused = true;
-        t.tag.el.classList.add("alert");
-        if (t.onPause) t.onPause();
-      }
-      placeOn(L.obj, L.curve, t.dist, L.len, L.kind);
-      if (t.dist >= L.len + extra) {
-        if (t.leg < t.legs.length - 1) {
-          L.obj.visible = false;
-          t.leg++; t.dist = 0;
-        } else {
-          t.done = true;
-          placeOn(L.obj, L.curve, L.len + extra, L.len, L.kind);
-          if (t.onArrive) t.onArrive();
-        }
-      }
-    }
-  }
   function clearTrips() {
     for (const id of [...trips.keys()]) clearTrip(id);
-    for (const p of Object.values(parked)) p.visible = true;
   }
 
   // 飘字（交付收款）
@@ -726,20 +700,64 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     el.textContent = text;
     const v = new THREE.Vector3(x, heightAt(x, z) + 6, z), born = performance.now();
     const L = addLabel(el, () => v.set(x, heightAt(x, z) + 6 + (performance.now() - born) / 300, z));
-    setTimeout(() => removeLabel(L), 2600);
+    setTimeout(() => removeLabel(L), 2800);
   }
 
   // ---------- 状态：时段、政策、资质、公司名 ----------
-  let skyTo = SKY.setup, night = 0;
-  function setPhase(p) { skyTo = SKY[p] || SKY.setup; }
-  function setPolicy(policy) {
-    canal.visible = policy === "canal";
-    for (const s of jamShips) s.visible = policy === "jam";
-    const c = policy === "border" ? 0x22c55e : 0xef4444;
-    border.userData.light.material.color.set(c); border.userData.light.material.emissive.set(c);
+  let skyTo = SKY.setup, night = 0, clockH = null;
+  function setPhase(p) { skyTo = SKY[p] || SKY.setup; clockH = null; }
+  // 游戏时钟驱动昼夜：6 点日出、12 点正午、18 点日落，夜里城市亮灯
+  function setClock(h) { clockH = h; }
+  const cA = new THREE.Color(), cB = new THREE.Color();
+  const mixHex = (a, b, t) => cA.set(a).lerp(cB.set(b), Math.max(0, Math.min(1, t))).getHex();
+  function skyAt(h) {
+    const ang = ((h - 6) / 24) * Math.PI * 2, e = Math.sin(ang);
+    const day = smooth(-0.12, 0.3, e), dusk = e > -0.25 ? Math.max(0, 1 - Math.abs(e) / 0.32) : 0;
+    let bg = mixHex(0x16203a, 0xbfe0f5, day);
+    bg = mixHex(bg, 0xf2a46c, dusk * 0.5);
+    const up = e > -0.05;
+    return {
+      bg,
+      sun: up ? [Math.cos(ang) * 170, Math.max(0.08, e) * 170 + 12, 70] : [-Math.cos(ang) * 140, 120, 40],
+      sunC: up ? mixHex(0xffb37a, 0xfff4e0, smooth(0, 0.45, e)) : 0x9db4ff,
+      sunI: up ? 0.5 + 2.1 * day : 0.38,
+      hemi: [mixHex(0x40508a, 0xeaf6ff, day), mixHex(0x1c2030, 0x6b7a4a, day), 0.5 + 0.7 * day],
+      night: 1 - day,
+    };
   }
+  // 按周解锁：没开放的业务线路画成虚影，开放时线路“画”出来
+  const reveal = [];
+  function setUnlocked(lines, animate) {
+    for (const [id, m] of Object.entries(routeMeshes)) {
+      if (ROUTES[id].kind === "road") continue;
+      const on = (ROUTE_LINES[id] || []).some((l) => lines.includes(l));
+      const mats = Array.isArray(m.material) ? m.material : [m.material];
+      const was = m.userData.on;
+      m.userData.on = on;
+      for (const mt of mats) { mt.transparent = true; mt.opacity = on ? (mt.userData.op ?? (mt.userData.op = mt.opacity)) : 0.16; mt.needsUpdate = true; }
+      if (on && was === false && animate) {
+        const g = m.geometry, full = g.index ? g.index.count : g.attributes.position.count;
+        reveal.push({ g, full, t: 0 });
+        g.setDrawRange(0, 0);
+      }
+    }
+  }
+  // 地面上扩散的光圈：来单、签单、到达、解锁时的反馈
+  const pulses = [];
+  function pulseAt(node, color = 0xfacc15, size = 1) {
+    const [x, z] = POS[node] || YARD;
+    const m = new THREE.Mesh(new THREE.RingGeometry(0.8, 1.3, 40), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false }));
+    m.rotation.x = -Math.PI / 2;
+    m.position.set(x, heightAt(x, z) + 0.6, z);
+    scene.add(m);
+    pulses.push({ m, t: 0, size });
+  }
+  function setPolicy() {}
   function setQuals(q) {
-    for (const [k, b] of Object.entries(qualB)) if (q[k] && !b.visible) { b.visible = true; b.userData.grow = 0.001; }
+    for (const [k, b] of Object.entries(qualB)) {
+      if (q[k] && !b.visible) { b.visible = true; b.userData.grow = 0.001; }
+      else if (!q[k]) b.visible = false;
+    }
   }
   function setCompany(name) {
     const x = flagTex.getContext("2d");
@@ -789,7 +807,8 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     controls.target.z = Math.max(-100, Math.min(140, controls.target.z));
     controls.update();
     // 天色渐变
-    const k = Math.min(1, dt * 1.5);
+    if (clockH != null) skyTo = skyAt(clockH);
+    const k = Math.min(1, dt * (clockH != null ? 4 : 1.5));
     cTmp.set(skyTo.bg); scene.background.lerp(cTmp, k); scene.fog.color.copy(scene.background);
     cTmp.set(skyTo.sunC); sun.color.lerp(cTmp, k);
     sun.intensity += (skyTo.sunI - sun.intensity) * k;
@@ -810,7 +829,8 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     for (let i = 0; i < fp.count; i++) { const x = fp.getX(i); fp.setZ(i, Math.sin(x * 2.4 - t * 4) * 0.12 * (x + 1.2)); }
     fp.needsUpdate = true;
     for (const b of Object.values(qualB)) if (b.userData.grow > 0 && b.userData.grow < 1) { b.userData.grow = Math.min(1, b.userData.grow + dt * 0.8); const g = b.userData.grow; b.scale.set(0.15, 0.15 * (1 - Math.pow(1 - g, 3)), 0.15); }
-    stepTrips(dt);
+    for (let i = reveal.length - 1; i >= 0; i--) { const r = reveal[i]; r.t += dt / 2.2; r.g.setDrawRange(0, Math.floor(r.full * Math.min(1, r.t))); if (r.t >= 1) reveal.splice(i, 1); }
+    for (let i = pulses.length - 1; i >= 0; i--) { const P = pulses[i]; P.t += dt / 1.6; const sc = 1 + P.t * 9 * P.size; P.m.scale.set(sc, sc, sc); P.m.material.opacity = 0.9 * (1 - P.t); if (P.t >= 1) { scene.remove(P.m); P.m.geometry.dispose(); pulses.splice(i, 1); } }
     renderer.render(scene, camera);
     // HTML 标签跟随
     const w = renderer.domElement.clientWidth, h = renderer.domElement.clientHeight;
@@ -829,10 +849,9 @@ export function createWorld(host, labelHost, { onPin } = {}) {
   requestAnimationFrame(frame);
 
   return {
-    setPhase, setInset, setPolicy, setQuals, setCompany, setYardInfo, setOrders, highlightLane, focusLane,
-    view: (name) => VIEWS[name]?.(), flyTo, dispatch, resume, setTag, clearTrips, popAt,
+    setPhase, setClock, setInset, setPolicy, setQuals, setUnlocked, setCompany, setYardInfo, setOrders, highlightLane, focusLane,
+    view: (name) => VIEWS[name]?.(), flyTo, dispatch, setTripProgress, finishTrip, clearTrips, popAt, pulseAt,
     spin: (on) => { autoSpin = on; },
-    setSpeed: (k) => { speedMul = k; },
     routeIds,
   };
 }
