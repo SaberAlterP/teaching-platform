@@ -50,6 +50,15 @@ export async function openCourse(courseId: string) {
   redirect("/teacher/course");
 }
 
+// 保存首页课程方块的顺序（只记自己的顺序，不影响其他老师）
+export async function saveCourseOrder(ids: string[]) {
+  const t = await requireTeacher();
+  const mine = new Set((await listTeacherCourses(t.id)).map((c) => c.id));
+  const clean = [...new Set(ids)].filter((id) => mine.has(id));
+  await db.update(schema.users).set({ courseOrder: clean }).where(eq(schema.users.id, t.id));
+  revalidatePath("/teacher", "layout");
+}
+
 export async function newCourse(title: string) {
   const t = await requireTeacher();
   const course = await createCourse(t.id, title.trim().slice(0, 100) || "新课程");

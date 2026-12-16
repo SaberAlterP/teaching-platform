@@ -1,0 +1,1 @@
+ALTER TABLE "users" ADD COLUMN "course_order" jsonb DEFAULT '[]'::jsonb NOT NULL;

@@ -1,7 +1,7 @@
 "use client";
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
-import { reviewTeacher, saveSignupMode, setAdmin } from "../actions";
+import { renameTeacher, reviewTeacher, saveSignupMode, setAdmin } from "../actions";
 import type { SignupMode } from "@/lib/site";
 
 export function AdminToggle({ id, isAdmin, self }: { id: string; isAdmin: boolean; self: boolean }) {
@@ -74,5 +74,39 @@ export function SignupModeSelect({ mode }: { mode: SignupMode }) {
         </button>
       ))}
     </div>
+  );
+}
+
+// 老师名字：点「改名」就地编辑，回车或点保存
+export function NameEditor({ id, name }: { id: string; name: string }) {
+  const router = useRouter();
+  const [editing, setEditing] = useState(false);
+  const [val, setVal] = useState(name);
+  const [err, setErr] = useState("");
+  const [pending, start] = useTransition();
+  const save = () =>
+    start(async () => {
+      const r = await renameTeacher(id, val);
+      setErr(r.error ?? "");
+      if (!r.error) { setEditing(false); router.refresh(); }
+    });
+  if (!editing)
+    return (
+      <span>
+        {name}{" "}
+        <button className="text-xs text-brand-600 hover:underline" onClick={() => { setVal(name); setEditing(true); }}>改名</button>
+      </span>
+    );
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      <input
+        className="input !w-36 !py-1" value={val} maxLength={50} autoFocus
+        onChange={(e) => setVal(e.target.value)}
+        onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setEditing(false); }}
+      />
+      <button className="btn-primary !px-2 !py-1 text-xs" disabled={pending} onClick={save}>保存</button>
+      <button className="btn-ghost !px-2 !py-1 text-xs" onClick={() => setEditing(false)}>取消</button>
+      {err && <span className="text-xs text-red-600">{err}</span>}
+    </span>
   );
 }

@@ -33,6 +33,8 @@ export const users = pgTable("users", {
   onboarded: boolean("onboarded").notNull().default(false), // 老师是否已看过新手引导
   // 登录令牌版本：改密码、被重置密码时加 1，之前签发的令牌全部失效（其他设备上的登录被踢下线）
   sessionVersion: integer("session_version").notNull().default(0),
+  // 老师首页课程方块的自定义顺序（课程 id 列表）；没出现在里面的课程排在后面，按创建时间
+  courseOrder: jsonb("course_order").$type<string[]>().notNull().default([]),
   createdAt: createdAt(),
   lastLoginAt: timestamp("last_login_at", { withTimezone: true }),
 });

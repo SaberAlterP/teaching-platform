@@ -83,3 +83,18 @@ export async function saveSignupMode(mode: SignupMode): Promise<Result> {
     return fail(e);
   }
 }
+
+// 管理员修改老师的显示名称（登录用户名不变，不影响登录）
+export async function renameTeacher(id: string, name: string): Promise<Result> {
+  try {
+    await requireAdmin();
+    const n = name.trim().slice(0, 50);
+    if (!n) return { error: "名字不能为空" };
+    await db.update(schema.users).set({ name: n }).where(and(eq(schema.users.id, id), eq(schema.users.role, "TEACHER")));
+    revalidatePath("/admin", "layout");
+    revalidatePath("/teacher", "layout");
+    return {};
+  } catch (e) {
+    return fail(e);
+  }
+}
