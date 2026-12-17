@@ -5,6 +5,7 @@ import { getTeacherCourse, teachesCourse } from "@/lib/course";
 import { CourseCard } from "@/components/CourseCard";
 import { openCourse } from "./actions";
 import { PendingButton } from "@/components/PendingButton";
+import { CourseGrid } from "./CourseGrid";
 import { NewCourseTile } from "./NewCourseTile";
 import { HomeComposer } from "./HomeComposer";
 import { greeting } from "@/lib/greeting";
@@ -61,12 +62,15 @@ export default async function TeacherHome() {
         <h2 className="text-xl font-bold">我的课程</h2>
         <span className="pb-0.5 text-slate-500">共 {courses.length} 门</span>
       </div>
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {courses.map((c, i) => {
+      <CourseGrid
+        extra={<NewCourseTile />}
+        items={courses.map((c, i) => {
           const s = stat(c.id);
           const empty = s.lessons === 0;
-          return (
-            <form key={c.id} action={openCourse.bind(null, c.id)} className="group">
+          return {
+            id: c.id,
+            node: (
+              <form key={c.id} action={openCourse.bind(null, c.id)} className="group">
               <PendingButton className="block h-full w-full text-left">
                 <CourseCard title={c.title} description={c.description} index={i} muted={empty}>
                   {empty ? (
@@ -84,10 +88,10 @@ export default async function TeacherHome() {
                 </CourseCard>
               </PendingButton>
             </form>
-          );
+            ),
+          };
         })}
-        <NewCourseTile />
-      </div>
+      />
       </section>
     </div>
   );

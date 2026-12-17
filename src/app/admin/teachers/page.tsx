@@ -1,7 +1,7 @@
 import { requireAdmin } from "@/lib/auth";
 import { loadTeacherOverview } from "../usage";
 import { getSignupMode } from "@/lib/site";
-import { AdminToggle, ReviewButtons, SignupModeSelect } from "./TeacherRow";
+import { AdminToggle, NameEditor, ReviewButtons, SignupModeSelect } from "./TeacherRow";
 
 const fmt = (d: Date | null) => (d ? new Date(d).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "从未登录");
 
@@ -47,7 +47,7 @@ export default async function TeachersPage() {
           <tbody>
             {rows.map((t) => (
               <tr key={t.id} className="border-t border-slate-100">
-                <td className="px-4 py-2">{t.name} <span className="text-slate-400">{t.username}</span>{t.email && <div className="text-xs text-slate-400">{t.email}</div>}</td>
+                <td className="px-4 py-2"><NameEditor id={t.id} name={t.name} /> <span className="text-slate-400">{t.username}</span>{t.email && <div className="text-xs text-slate-400">{t.email}</div>}</td>
                 <td className="px-2 py-2 text-right">{t.courses}</td>
                 <td className="px-2 py-2 text-right">{t.lessons}</td>
                 <td className="px-2 py-2 text-slate-500">{fmt(t.lastLoginAt)}</td>

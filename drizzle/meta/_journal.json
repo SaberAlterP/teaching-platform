@@ -92,6 +92,13 @@
       "when": 1791901629188,
       "tag": "0012_ai_daily_limit",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797400716561,
+      "tag": "0013_course_order",
+      "breakpoints": true
     }
   ]
 }

@@ -26,12 +26,18 @@ export const teachesCourse = (teacherId: string) => courseAccess(teacherId, "edi
 // 能查看的课程（含仅浏览）
 export const viewsCourse = (teacherId: string) => courseAccess(teacherId, "view");
 
-// 老师的全部课程（自己创建的、共建的、仅浏览的，按创建时间）
-export function listTeacherCourses(teacherId: string) {
-  return db.query.courses.findMany({
-    where: viewsCourse(teacherId),
-    orderBy: asc(schema.courses.createdAt),
-  });
+// 老师的全部课程（自己创建的、共建的、仅浏览的），按老师自定义的顺序，其余按创建时间
+export async function listTeacherCourses(teacherId: string) {
+  const [list, me] = await Promise.all([
+    db.query.courses.findMany({ where: viewsCourse(teacherId), orderBy: asc(schema.courses.createdAt) }),
+    db.query.users.findFirst({ where: eq(schema.users.id, teacherId), columns: { courseOrder: true } }),
+  ]);
+  // 老师自己排过的顺序优先，没排过的（新建、新受邀的）接在后面，保持创建时间顺序
+  const pos = new Map((me?.courseOrder ?? []).map((id, i) => [id, i]));
+  return list
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => (pos.get(a.c.id) ?? 1e9) - (pos.get(b.c.id) ?? 1e9) || a.i - b.i)
+    .map((x) => x.c);
 }
 
 // 新建课程，同时建一个默认班级
