@@ -38,14 +38,18 @@ describe("订单与报价（表 1、表 2）", () => {
     expect(E.unlocked(3)).toContain("RAIL");
     expect(E.unlocked(5)).toContain("MM");
   });
-  it("客户预算＝最优成本×1.18～1.45，截止时间不少于 24 小时", () => {
+  it("客户预算＝最优成本×1.25～1.5 且至少多 300 元，截止时间不少于 24 小时", () => {
     let s = 1;
     const rng = () => ((s = (s * 16807) % 2147483647) / 2147483647);
     for (let i = 0; i < 200; i++) {
       const o = E.genOrder(rng, 100, 4, i);
       expect(E.unlocked(4)).toContain(o.line);
-      expect(o.cap).toBeGreaterThanOrEqual(Math.round(o.base * 1.18 / 10) * 10 - 10);
-      expect(o.cap).toBeLessThanOrEqual(Math.round(o.base * 1.45 / 10) * 10 + 10);
+      expect(o.cap).toBeGreaterThanOrEqual(Math.max(o.base * 1.25, o.base + 300) - 10);
+      expect(o.cap).toBeLessThanOrEqual(Math.max(o.base * 1.5, o.base + 500) + 10);
+      // “帮我定价”至少赚 300 元，且不超过客户预算
+      const help = E.priceBand(o.base, o.cap).quick[3][1];
+      expect(help).toBeLessThanOrEqual(o.cap);
+      expect(help - o.base).toBeGreaterThanOrEqual(Math.min(300, o.cap * 0.96 - o.base) - 10);
       expect(o.deadlineT - 100).toBeGreaterThanOrEqual(24);
       expect(E.plansFor(o).length).toBeGreaterThan(0);
     }

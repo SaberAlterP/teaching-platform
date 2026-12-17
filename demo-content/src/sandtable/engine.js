@@ -3,7 +3,8 @@
 
 export const WEEK_H = 168; // 一周 168 游戏小时；1 倍速下 1 游戏小时 = 现实 1 秒
 export const START_CASH = 200000;
-export const FIXED = 3000; // 房租、工资、保险，每 168 小时扣一次，开局即扣第 1 周（v6 原为 12000：每单平均毛利约 680 元，一周要 18 单才保本，学生普遍只亏不赚）
+export const FIXED = 2000; // 房租、工资、保险，每周结束时扣一次（v6 原为开局就扣 12000：每单平均毛利约 680 元，一周要 18 单才保本，学生普遍只亏不赚）
+export const MIN_MARGIN = 300; // 每张单客户至少多给这么多：零担成本只有几百元，按比例算毛利不到 100 元，接了白忙
 export const LATE_RATE = 0.2; // 迟到扣报价 20%
 export const POOL_MAX = 5; // 池内最多同时挂 5 单
 export const POOL_START = 3;
@@ -168,7 +169,8 @@ export function genOrder(rng, t, week, seq) {
   const best = cs[0];
   const base = best ? best.r.cost : 2000;
   o.base = base;
-  o.cap = r10(base * (1.18 + rng() * 0.27)); // 客户预算＝最优方案成本 × 1.18～1.45
+  // 客户预算＝最优方案成本 × 1.25～1.5，且至少比成本多 300～500 元（v6 原为 × 1.18～1.45，新手一周做 5 单要亏到第 5 周）
+  o.cap = r10(Math.max(base * (1.25 + rng() * 0.25), base + MIN_MARGIN + rng() * 200));
   o.deadlineT = t + Math.max(24, Math.round((best ? best.r.hours : 48) * (1.25 + rng() * 0.55))); // 时效 × 1.25～1.80，不少于 24 小时
   o.limitH = o.deadlineT - t;
   return o;
@@ -181,9 +183,9 @@ export function priceBand(cost, cap) {
     lo, hi,
     quick: [
       ["保本", r10(cost * 1.02)],
-      ["稳赚", r10(cost * 1.18)],
+      ["稳赚", r10(Math.max(cost * 1.18, cost + 200))],
       ["顶格", r10(cap * 0.98)],
-      ["帮我定价", r10(Math.min(cost * 1.28, Math.max(cost * 1.02, cap * 0.96)))],
+      ["帮我定价", r10(Math.min(Math.max(cost * 1.28, cost + MIN_MARGIN), Math.max(cost * 1.02, cap * 0.96)))],
     ],
   };
 }

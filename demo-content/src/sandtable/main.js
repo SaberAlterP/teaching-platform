@@ -57,7 +57,7 @@ function newGame(pk) {
     company: setup.company.trim() || (pk && PK.view?.me?.name ? `${PK.view.me.name}运输` : "我的运输公司"),
     pk: pk || null,
     cash: START_CASH, shownCash: START_CASH, seq: 0, nextAt: 0,
-    weekCharged: -1, fixedCharged: 0, lastWeek: 0,
+    weekCharged: 0, fixedCharged: 0, lastWeek: 0,
     orders: [], jobs: [],
     stats: { signed: 0, lost: 0, missed: 0, delivered: 0, onTime: 0, late: 0, revenue: 0, cost: 0, profit: 0, docErrors: 0, runs: [] },
     streak: 0, achv: new Set(), rank: rankOf(0).name,
@@ -69,7 +69,7 @@ function newGame(pk) {
   closeModal();
   renderAll();
   splash(`<small>${esc(G.company)}</small><b>第 1 周</b><p>🔓 ${UNLOCK[0].title}</p>`);
-  if (G.guide) setTimeout(() => toast(`开局现金 ${money(G.cash)} 元（已付第 1 周房租工资 ${money(FIXED)} 元）。左边挑一单点「报价」，签了就直接作业、发运。钟一直在走！`, "info", 6000), 900);
+  if (G.guide) setTimeout(() => toast(`开局现金 ${money(G.cash)} 元（每周结束时扣房租工资 ${money(FIXED)} 元）。左边挑一单点「报价」，签了就直接作业、发运。钟一直在走！`, "info", 6000), 900);
 }
 const week = () => Math.min(G.weeks, Math.floor(G.t / WEEK_H) + 1);
 function clockText() {
@@ -156,18 +156,17 @@ function loop(now) {
   else if (uiAcc > 0.25) { uiAcc = 0; tickUI(); }
 }
 let structChanged = false;
+// 每周结束时扣这一周的房租工资（最后一周在终局那一刻扣）
 function chargeFixed() {
-  const wk = Math.floor(G.t / WEEK_H);
-  if (wk !== G.weekCharged && wk < G.weeks) {
-    G.weekCharged = wk;
+  const done = Math.min(G.weeks, Math.floor(G.t / WEEK_H));
+  while (G.weekCharged < done) {
+    G.weekCharged++;
     G.cash -= FIXED;
     G.fixedCharged += FIXED;
-    if (wk > 0) {
-      toast(`第 ${wk + 1} 周固定成本 −${money(FIXED)} 元（房租、工资、保险）`, "bad");
-      sfx("bad");
-      if (world) world.popAt("总部", `−${money(FIXED)} 房租工资`, "bad");
-      flashCash();
-    }
+    toast(`第 ${G.weekCharged} 周结束，扣本周固定成本 −${money(FIXED)} 元（房租、工资、保险）`, "bad");
+    sfx("bad");
+    if (world) world.popAt("总部", `−${money(FIXED)} 房租工资`, "bad");
+    flashCash();
     if (G.cash < 0) toast("⚠️ 现金为负，注意周转", "bad");
     structChanged = true;
   }
@@ -183,7 +182,7 @@ function newWeek(w) {
       if (at) { world.pulseAt(at, 0x22c55e, 1.6); world.popAt(at, `🔓 ${u.title}`, "big"); }
     }
     splash(`<small>第 ${w} 周</small><b>🔓 新业务开放</b><p>${u.title}</p><p class="s">${u.ability}</p>`, 3200);
-  } else splash(`<small>${esc(G.company)}</small><b>第 ${w} 周</b><p>本周固定成本 −${money(FIXED)} 元</p>`);
+  } else splash(`<small>${esc(G.company)}</small><b>第 ${w} 周</b><p>上周房租工资已扣 −${money(FIXED)} 元</p>`);
   structChanged = true;
 }
 
@@ -610,7 +609,7 @@ function renderStart() {
   $("#hud").innerHTML = ""; $("#pool").innerHTML = ""; $("#jobs").innerHTML = ""; $("#hint").hidden = true;
   el.innerHTML = `<div class="sbox">
     <div class="logo">🚛🚢✈️🚆</div><h1>运输企业经营沙盘</h1><p class="lead">实时单票流 · 广西—东盟运输走廊</p>
-    <div class="story">你在南宁开了一家小运输公司，账上 <b>20 万</b>，每周房租工资 <b>${money(FIXED)} 元</b>。<br>客户随时来询价——<b>报价、接单、作业、发运</b>，车船在路上按小时跑，到点自动入账。<br>钟不停，账本说话。</div>
+    <div class="story">你在南宁开了一家小运输公司，账上 <b>20 万</b>，每周房租工资 <b>${money(FIXED)} 元</b>（周末结算）。<br>客户随时来询价——<b>报价、接单、作业、发运</b>，车船在路上按小时跑，到点自动入账。<br>钟不停，账本说话。</div>
     <div class="flow">${[["📞", "来单询价"], ["💬", "报价成交"], ["🧩", "工序单证"], ["🚀", "发运在途"], ["💰", "到达入账"]].map(([i, t]) => `<div><span>${i}</span>${t}</div>`).join('<i>→</i>')}</div>
     <div class="unl">${UNLOCK.map((u) => `<div><b>第 ${u.week} 周${u.week === 4 ? "起" : ""}</b>${u.lines.map((l) => LINES[l].icon).join("")} ${u.title}</div>`).join("")}</div>
     <div class="sf"><label>公司名称<input data-s="company" value="${esc(setup.company)}" placeholder="我的运输公司" maxlength="12"></label>
