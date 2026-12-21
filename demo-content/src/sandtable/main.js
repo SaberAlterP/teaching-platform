@@ -15,7 +15,8 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const shuffle = (a) => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 const DAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const START_HOUR = 8; // 开局是周一早上 8 点
-const SLOW = 0.1; // 办单（报价、作业窗开着）时的时间倍率
+const SLOW = 0.1; // 办单（报价、作业窗开着）时的时间倍率（单人模式）
+const PK_EXTRA_H = 48; // 联网 PK 时钟不放慢，订单期限多给 48 小时
 
 // ================= 声音（WebAudio 合成，不用素材文件） =================
 let actx = null, muted = false;
@@ -53,7 +54,8 @@ let setup = { weeks: 6, company: "", guide: true };
 // pk：联网比赛的设置 { seed, weeks, speed, round }；同一场比赛所有人拿到一样的订单流
 function newGame(pk) {
   G = {
-    t: 0, speed: pk ? pk.speed : 1, paused: false, over: false, weeks: pk ? pk.weeks : +setup.weeks, guide: setup.guide,
+    // 联网 PK 迟到的人直接进到全班当前的时刻
+    t: pk ? Math.min(pk.weeks * WEEK_H, Math.max(0, ((Date.now() + PK.offset - pk.startAt) / 1000) * pk.speed)) : 0, speed: pk ? pk.speed : 1, paused: false, over: false, weeks: pk ? pk.weeks : +setup.weeks, guide: setup.guide,
     company: setup.company.trim() || (pk && PK.view?.me?.name ? `${PK.view.me.name}运输` : "我的运输公司"),
     pk: pk || null,
     cash: START_CASH, shownCash: START_CASH, seq: 0, nextAt: 0,
@@ -104,6 +106,7 @@ function addOrder(quiet) {
   const at = G.seq < POOL_START ? 0 : G.nextAt;
   const o = genOrder(orderRng(G.seq + 1), at, Math.min(G.weeks, Math.floor(at / WEEK_H) + 1), ++G.seq);
   o.created = G.t;
+  if (G.pk) o.limitH += PK_EXTRA_H;
   o.deadlineT = G.t + o.limitH;
   G.orders.push(o);
   if (!quiet) { sfx("order"); if (world) world.pulseAt(o.from, 0x60a5fa, 0.6); }
@@ -122,8 +125,11 @@ function loop(now) {
   if (G.over || G.paused) return;
   // 1 倍速：1 游戏小时 = 现实 1 秒。开着报价或作业窗时时间放慢到 1/10（v6 原设计钟不停，
   // 但走完一单工序单证要几十秒＝几十个游戏小时，几乎单单迟到；放慢后钟仍在走、车仍在跑）
-  const busy = !!(quoting || working);
-  G.t += real * G.speed * turbo * (busy ? SLOW : 1);
+  // 联网 PK：全班共用一个时钟，按服务器时间算（开赛后过了多少秒 × 速度），同一时刻人人在同一周同一钟点，同时结束；
+  // 不放慢，改为 PK 订单多给 48 小时期限
+  const busy = !G.pk && !!(quoting || working);
+  if (G.pk) G.t = Math.max(G.t, ((Date.now() + PK.offset - G.pk.startAt) / 1000) * G.speed);
+  else G.t += real * G.speed * turbo * (busy ? SLOW : 1);
   if (busy !== G.busy) { G.busy = busy; const c = $("#slow"); if (c) c.hidden = !busy; }
   const end = G.weeks * WEEK_H;
   if (G.t >= end) G.t = end;
@@ -852,7 +858,7 @@ function pkCountdown(v) {
   const go = () => {
     PK.screen = null;
     PK.lastRank = 0;
-    newGame({ seed: v.seed, weeks: v.weeks, speed: v.speed, round: v.round });
+    newGame({ seed: v.seed, weeks: v.weeks, speed: v.speed, round: v.round, startAt: v.startAt });
     splash(`<small>联网 PK · 房间 ${esc(v.code)}</small><b>🏁 开赛！</b><p>${v.count} 人同场，同一批订单，看谁净资产最高</p>`, 2600);
     sfx("fanfare");
   };
@@ -938,11 +944,12 @@ function renderPkScreen() {
   el.innerHTML = `<div class="sbox pk"><div class="logo">🏁</div><h1>房间 ${esc(v?.code || PK.room)}</h1>
     <p class="lead">${v?.status === "running" ? "比赛已经开始了——马上加入！" : host ? "你是房主（老师）：人到齐了就开赛" : "已加入，等待老师开始比赛<span class=\"dots\"></span>"}</p>
     <div class="lobby"><b>已加入 ${v?.count || 0} 人</b><div class="chips">${names || '<span class="muted sm">还没有学生加入</span>'}</div></div>
-    ${host ? `<div class="sf"><label>局长<span class="seg">${[6, 12].map((n) => `<button class="${PK.weeks === n ? "on" : ""}" data-act="pkOpt" data-k="weeks" data-v="${n}">${n} 周<small>${n === 6 ? "约 17 分钟" : "约 34 分钟"}</small></button>`).join("")}</span></label>
+    ${host ? `<div class="sf"><label>局长<span class="seg">${[6, 12].map((n) => `<button class="${PK.weeks === n ? "on" : ""}" data-act="pkOpt" data-k="weeks" data-v="${n}">${n} 周</button>`).join("")}</span></label>
       <label>速度<span class="seg">${[1, 2, 4].map((n) => `<button class="${PK.speed === n ? "on" : ""}" data-act="pkOpt" data-k="speed" data-v="${n}">${n}×</button>`).join("")}</span></label>
+      <label>全班同时结束<b class="pkdur">约 ${Math.round((PK.weeks * WEEK_H) / PK.speed / 60)} 分钟</b></label>
       <label class="cb"><input type="checkbox" data-act="pkPlays" ${PK.hostPlays ? "checked" : ""}> 我也参加（不勾就看大屏排行）</label></div>
       <div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button><button class="btn big go" data-act="pkStart">🚀 开始比赛</button></div>`
-    : `<p class="muted sm">比赛规则和单人经营一样；速度由老师定，不能暂停。所有人拿到的是同一批订单，比的是最后的净资产。</p><div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button></div>`}
+    : `<p class="muted sm">比赛规则和单人经营一样；全班共用一个时钟，同时开始、同时结束，速度由老师定，不能暂停（作业时时间也不放慢，订单期限多给 48 小时）。所有人拿到的是同一批订单，比的是最后的净资产。</p><div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button></div>`}
   </div>`;
 }
 // 大屏上的“已开赛几分几秒”每秒走一次
