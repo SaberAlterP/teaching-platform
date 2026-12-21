@@ -802,6 +802,7 @@ function pkLeave() {
 }
 function pkStats(over) {
   const s = G.stats;
+  if (G.pk && !G.over) G.t = Math.min(G.weeks * WEEK_H, Math.max(G.t, ((Date.now() + PK.offset - G.pk.startAt) / 1000) * G.speed));
   return { net: G.cash, cash: G.cash, delivered: s.delivered, onTime: s.onTime, late: s.late, signed: s.signed, lost: s.lost, missed: s.missed, docErrors: s.docErrors, week: week(), progress: Math.min(1, G.t / (G.weeks * WEEK_H)), over };
 }
 async function pkTick(final) {
@@ -814,8 +815,21 @@ async function pkTick(final) {
   if (r.ok) applyView(r.data);
   else if (!r.timeout && r.data?.error?.includes("房间不存在")) { toast("房间已失效（服务器重启或太久没用），请重新加入", "bad"); pkLeave(); }
 }
+// 共用时钟下全班应在同一周。还落后共用时钟一周以上的（多半是没刷新、还在用旧版本的电脑），
+// 标成“时间没同步”，排到最后、不参加排名和领奖台，提醒刷新
+function pkNorm(v) {
+  if (!v.startAt || v.status === "lobby") return v;
+  const nowT = (Math.min(v.now, v.status === "ended" && v.endedAt ? v.endedAt : v.now) - v.startAt) / 1000 * v.speed;
+  const wk = Math.min(v.weeks, Math.floor(Math.max(0, nowT) / WEEK_H) + 1);
+  const ok = [], bad = [];
+  for (const p of v.players) { const st = p.week > 0 && p.week < wk - 1; (st ? bad : ok).push(st ? { ...p, stale: true } : p); }
+  const players = [...ok, ...bad];
+  const mi = players.findIndex((p) => p.me);
+  return { ...v, players, stale: bad.length, ranked: ok.length, me: { ...v.me, rank: mi >= 0 && !players[mi].stale ? mi + 1 : 0 } };
+}
 function applyView(v) {
   if (!v || v.error) return;
+  v = pkNorm(v);
   const prev = PK.view;
   PK.view = v;
   PK.offset = v.now - Date.now();
@@ -880,7 +894,7 @@ function pkRows(players, max = 999) {
     if (!p.week) return `<div class="lrow ${p.me ? "me" : ""} ${p.online ? "" : "off"}"><span class="lr">${medal(i)}</span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}</span><span class="lb"><em class="muted">等待数据…</em></span><span class="ls">${p.online ? "在线" : "离线"}</span></div>`;
     const d = p.net - START_CASH, w = Math.round((Math.abs(d) / top) * 100);
     const ot = p.onTime + p.late ? Math.round((p.onTime / (p.onTime + p.late)) * 100) : 0;
-    return `<div class="lrow ${p.me ? "me" : ""} ${p.online ? "" : "off"}"><span class="lr">${medal(i)}</span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}${p.over ? " 🏁" : ""}</span>
+    return `<div class="lrow ${p.me ? "me" : ""} ${p.online && !p.stale ? "" : "off"}"><span class="lr">${p.stale ? "⚠" : medal(i)}</span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}${p.over ? " 🏁" : ""}${p.stale ? `<small class="stale">时间没同步·请刷新页面</small>` : ""}</span>
       <span class="lb"><i class="${d < 0 ? "neg" : ""}" style="width:${w}%"></i><em>${d >= 0 ? "+" : "−"}${money(Math.abs(d))}</em></span>
       <span class="ls">交付 ${p.delivered} · 准点 ${ot}% · 第 ${p.week || 1} 周</span></div>`;
   }).join("");
@@ -889,10 +903,10 @@ function pkMini() {
   const v = PK.view;
   if (!v) return `<div id="pkmini"></div>`;
   const me = v.players.find((p) => p.me);
-  const top = v.players.slice(0, 5);
+  const top = v.players.filter((p) => !p.stale).slice(0, 5);
   const extra = me && v.me.rank > 5 ? `<div class="lrow me"><span class="lr"><b>${v.me.rank}</b></span><span class="ln">${esc(me.name)}</span><span class="lb"><em>${money(me.net)}</em></span></div>` : "";
   return `<div id="pkmini" class="pkmini"><h3>🏆 实时排行 <small>房间 ${esc(v.code)} · ${v.count} 人</small></h3>
-    <div class="myrank">我的名次 <b>${v.me.rank || "—"}</b> / ${v.count}</div>
+    <div class="myrank">${me?.stale ? `⚠ 你的时间没和全班同步，请<b>刷新页面</b>` : `我的名次 <b>${v.me.rank || "—"}</b> / ${v.ranked ?? v.count}`}</div>
     ${top.map((p, i) => `<div class="lrow ${p.me ? "me" : ""}"><span class="lr">${medal(i)}</span><span class="ln">${esc(p.name)}</span><span class="lb"><em>${money(p.net)}</em></span></div>`).join("")}${extra}</div>`;
 }
 function pkFinal() {
@@ -904,7 +918,7 @@ function pkFinal() {
     <div class="lb-list">${pkRows(v.players, 10)}</div></div>`;
 }
 function podium(players) {
-  const t = players.slice(0, 3);
+  const t = players.filter((p) => !p.stale).slice(0, 3);
   if (!t.length) return "";
   const order = [1, 0, 2].filter((i) => t[i]);
   return `<div class="podium">${order.map((i) => `<div class="pd p${i + 1}" style="animation-delay:${(2 - i) * 0.25}s"><span class="pm">${["🥇", "🥈", "🥉"][i]}</span><b>${esc(t[i].name)}</b><small>${money(t[i].net)} 元</small><div class="blk">${i + 1}</div></div>`).join("")}</div>`;
