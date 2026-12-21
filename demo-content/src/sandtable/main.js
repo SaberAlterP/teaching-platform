@@ -694,6 +694,12 @@ document.addEventListener("click", (e) => {
     case "pkEnd": pkCall("end").then((r) => r.ok && applyView(r.data)); break;
     case "pkReset": pkCall("reset").then((r) => { if (r.ok) { G = null; PK.screen = "lobby"; PK.playRound = r.data.round; closeModal(); if (world) world.clearTrips(); applyView(r.data); renderAll(); } }); break;
     case "pkOpt": PK[t.dataset.k] = +t.dataset.v; renderPkScreen(); break;
+    case "pkTab": {
+      PK.tab = t.dataset.v;
+      if (!G && PK.screen) renderPkScreen();
+      else { const mini = $("#pkmini"); if (mini) mini.outerHTML = pkMini(); const fin = $("#pkfinal"); if (fin) { PK.finKey = ""; fin.innerHTML = pkFinal(); } }
+      break;
+    }
     case "pkPlays": PK.hostPlays = !PK.hostPlays; renderPkScreen(); break;
     case "weeks": setup.weeks = +t.dataset.n; renderStart(); break;
     case "quote": openQuote(id); break;
@@ -753,7 +759,7 @@ document.addEventListener("keydown", (e) => {
 
 // ================= 联网 PK =================
 // 包在沙箱 iframe 里，由课时页面以登录身份转发到 /api/pk（见 HtmlFrame）。单独打开文件时没有父页面，不能联网。
-const PK = { avail: null, room: "1", joined: false, view: null, offset: 0, screen: null, playRound: 0, lastRank: 0, busy: false, hostPlays: false, weeks: 6, speed: 1, timer: 0, countdown: 0 };
+const PK = { tab: "zh", avail: null, room: "1", joined: false, view: null, offset: 0, screen: null, playRound: 0, lastRank: 0, busy: false, hostPlays: false, weeks: 6, speed: 1, timer: 0, countdown: 0 };
 const pkPending = new Map();
 let pkSeq = 0;
 function pkCall(op, data) {
@@ -817,15 +823,32 @@ async function pkTick(final) {
 }
 // 共用时钟下全班应在同一周。还落后共用时钟一周以上的（多半是没刷新、还在用旧版本的电脑），
 // 标成“时间没同步”，排到最后、不参加排名和领奖台，提醒刷新
+// 四个榜：综合（平台 100 分制）、经营能力（净赚）、交付能力（交付单数）、准点率（交付满 3 单才排）
+const OT_MIN = 3;
+const otRate = (p) => (p.delivered ? p.onTime / p.delivered : 0);
+const BOARDS = {
+  zh: { name: "综合", icon: "🏆", tip: "按课程成绩 100 分排：经营 40 + 准时 25 + 接单 15 + 单证 20", ok: () => true, cmp: (a, b) => b.score - a.score || b.net - a.net, val: (p) => `${p.score} 分`, bar: (p) => p.score / 100 },
+  biz: { name: "经营能力", icon: "💰", tip: "按净赚多少排", ok: () => true, cmp: (a, b) => b.net - a.net || b.score - a.score, val: (p) => `${p.net >= START_CASH ? "+" : "−"}${money(Math.abs(p.net - START_CASH))}`, bar: null },
+  del: { name: "交付能力", icon: "🚚", tip: "按交付单数排", ok: () => true, cmp: (a, b) => b.delivered - a.delivered || b.onTime - a.onTime || b.net - a.net, val: (p) => `${p.delivered} 单`, bar: "max" },
+  ot: { name: "准点率", icon: "⏱", tip: `按准点交付的比例排，交付满 ${OT_MIN} 单才上榜`, ok: (p) => p.delivered >= OT_MIN, cmp: (a, b) => otRate(b) - otRate(a) || b.delivered - a.delivered || b.net - a.net, val: (p) => (p.delivered ? `${Math.round(otRate(p) * 100)}%` : "—"), bar: (p) => otRate(p) },
+};
+// 共用时钟下全班应在同一周。还落后共用时钟一周以上的（多半是没刷新、还在用旧版本的电脑），
+// 标成“时间没同步”，排到最后、不参加排名和领奖台，提醒刷新
 function pkNorm(v) {
-  if (!v.startAt || v.status === "lobby") return v;
-  const nowT = (Math.min(v.now, v.status === "ended" && v.endedAt ? v.endedAt : v.now) - v.startAt) / 1000 * v.speed;
-  const wk = Math.min(v.weeks, Math.floor(Math.max(0, nowT) / WEEK_H) + 1);
-  const ok = [], bad = [];
-  for (const p of v.players) { const st = p.week > 0 && p.week < wk - 1; (st ? bad : ok).push(st ? { ...p, stale: true } : p); }
-  const players = [...ok, ...bad];
-  const mi = players.findIndex((p) => p.me);
-  return { ...v, players, stale: bad.length, ranked: ok.length, me: { ...v.me, rank: mi >= 0 && !players[mi].stale ? mi + 1 : 0 } };
+  let wk = 1;
+  if (v.startAt && v.status !== "lobby") {
+    const nowT = ((Math.min(v.now, v.status === "ended" && v.endedAt ? v.endedAt : v.now) - v.startAt) / 1000) * v.speed;
+    wk = Math.min(v.weeks, Math.floor(Math.max(0, nowT) / WEEK_H) + 1);
+  }
+  const all = v.players.map((p) => ({ ...p, stale: p.week > 0 && p.week < wk - 1, score: p.week ? platformScore(p, Math.max(1, p.week)).total : 0 }));
+  const boards = {}, ranks = {};
+  for (const [k, B] of Object.entries(BOARDS)) {
+    const live = all.filter((p) => p.week && !p.stale && B.ok(p)).sort(B.cmp).map((p, i) => ({ ...p, r: i + 1 }));
+    const rest = all.filter((p) => !(p.week && !p.stale && B.ok(p))).sort((a, b) => a.stale - b.stale || b.week - a.week).map((p) => ({ ...p, r: 0 }));
+    boards[k] = [...live, ...rest];
+    ranks[k] = boards[k].find((p) => p.me)?.r || 0;
+  }
+  return { ...v, players: boards.zh, boards, stale: all.filter((p) => p.stale).length, ranked: all.filter((p) => p.week && !p.stale).length, me: { ...v.me, rank: ranks.zh, ranks } };
 }
 function applyView(v) {
   if (!v || v.error) return;
@@ -850,8 +873,8 @@ function applyView(v) {
   }
   // 名次变化提示
   if (G?.pk && !G.over && v.me.rank) {
-    if (PK.lastRank && v.me.rank < PK.lastRank) { toast(`🏁 冲到第 ${v.me.rank} 名！`, "good"); sfx("coin"); }
-    else if (PK.lastRank && v.me.rank > PK.lastRank) { const ahead = v.players[v.me.rank - 2]; toast(`😤 被${ahead ? esc(ahead.name) : "同学"}超过了，现在第 ${v.me.rank} 名`, "bad"); }
+    if (PK.lastRank && v.me.rank < PK.lastRank) { toast(`🏁 综合排名冲到第 ${v.me.rank} 名！`, "good"); sfx("coin"); }
+    else if (PK.lastRank && v.me.rank > PK.lastRank) { const ahead = v.players[v.me.rank - 2]; toast(`😤 被${ahead ? esc(ahead.name) : "同学"}超过了，综合排名现在第 ${v.me.rank} 名`, "bad"); }
     PK.lastRank = v.me.rank;
   }
   // 刷新界面上和排行有关的部分
@@ -887,41 +910,62 @@ function pkCountdown(v) {
   };
   tick();
 }
-const medal = (i) => ["🥇", "🥈", "🥉"][i] || `<b>${i + 1}</b>`;
-function pkRows(players, max = 999) {
-  const top = Math.max(1, ...players.filter((p) => p.week).map((p) => Math.abs(p.net - START_CASH)));
-  return players.slice(0, max).map((p, i) => {
-    if (!p.week) return `<div class="lrow ${p.me ? "me" : ""} ${p.online ? "" : "off"}"><span class="lr">${medal(i)}</span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}</span><span class="lb"><em class="muted">等待数据…</em></span><span class="ls">${p.online ? "在线" : "离线"}</span></div>`;
-    const d = p.net - START_CASH, w = Math.round((Math.abs(d) / top) * 100);
-    const ot = p.onTime + p.late ? Math.round((p.onTime / (p.onTime + p.late)) * 100) : 0;
-    return `<div class="lrow ${p.me ? "me" : ""} ${p.online && !p.stale ? "" : "off"}"><span class="lr">${p.stale ? "⚠" : medal(i)}</span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}${p.over ? " 🏁" : ""}${p.stale ? `<small class="stale">时间没同步·请刷新页面</small>` : ""}</span>
-      <span class="lb"><i class="${d < 0 ? "neg" : ""}" style="width:${w}%"></i><em>${d >= 0 ? "+" : "−"}${money(Math.abs(d))}</em></span>
-      <span class="ls">交付 ${p.delivered} · 准点 ${ot}% · 第 ${p.week || 1} 周</span></div>`;
+const medal = (r) => (r ? ["🥇", "🥈", "🥉"][r - 1] || `<b>${r}</b>` : "");
+const pkTabs = (small) => `<div class="pktabs ${small ? "sm" : ""}">${Object.entries(BOARDS).map(([k, B]) => `<button class="${PK.tab === k ? "on" : ""}" data-act="pkTab" data-v="${k}" title="${B.tip}">${B.icon} ${B.name}</button>`).join("")}</div>`;
+const pkBoard = (v) => v.boards?.[PK.tab] || v.players;
+function pkRows(players, max = 999, tab = PK.tab) {
+  const B = BOARDS[tab];
+  const topNet = Math.max(1, ...players.filter((p) => p.week).map((p) => Math.abs(p.net - START_CASH)));
+  const topDel = Math.max(1, ...players.map((p) => p.delivered || 0));
+  return players.slice(0, max).map((p) => {
+    const cls = `lrow ${p.me ? "me" : ""} ${p.online && !p.stale ? "" : "off"}`;
+    if (!p.week) return `<div class="${cls}"><span class="lr"></span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}</span><span class="lb"><em class="muted">等待数据…</em></span><span class="ls">${p.online ? "在线" : "离线"}</span></div>`;
+    const d = p.net - START_CASH;
+    const w = B.bar === null ? Math.abs(d) / topNet : B.bar === "max" ? (p.delivered || 0) / topDel : B.bar(p);
+    const neg = tab === "biz" && d < 0;
+    const ot = p.delivered ? Math.round(otRate(p) * 100) : 0;
+    const note = p.stale ? `<small class="stale">时间没同步·请刷新页面</small>` : !B.ok(p) ? `<small class="stale nb">交付满 ${OT_MIN} 单才上榜</small>` : "";
+    return `<div class="${cls}"><span class="lr">${p.stale ? "⚠" : medal(p.r)}</span><span class="ln">${esc(p.name)}${p.teacher ? "（老师）" : ""}${p.over ? " 🏁" : ""}${note}</span>
+      <span class="lb"><i class="${neg ? "neg" : ""}" style="width:${Math.round(Math.max(0, Math.min(1, w)) * 100)}%"></i><em>${B.val(p)}</em></span>
+      <span class="ls">综合 ${p.score} 分 · ${d >= 0 ? "+" : "−"}${money(Math.abs(d))} · 交付 ${p.delivered} · 准点 ${ot}% · 第 ${p.week || 1} 周</span></div>`;
   }).join("");
+}
+// 四个榜各前三，大屏和结算页上一眼看全
+function pkCards(v) {
+  return `<div class="pkcards">${Object.entries(BOARDS).map(([k, B]) => {
+    const top = (v.boards?.[k] || []).filter((p) => p.r).slice(0, 3);
+    return `<div class="pkcard ${PK.tab === k ? "on" : ""}" data-act="pkTab" data-v="${k}"><h5>${B.icon} ${B.name}榜</h5>${top.length ? top.map((p) => `<div><span>${medal(p.r)}</span><b>${esc(p.name)}</b><em>${B.val(p)}</em></div>`).join("") : '<p class="muted sm">还没人上榜</p>'}</div>`;
+  }).join("")}</div>`;
 }
 function pkMini() {
   const v = PK.view;
   if (!v) return `<div id="pkmini"></div>`;
-  const me = v.players.find((p) => p.me);
-  const top = v.players.filter((p) => !p.stale).slice(0, 5);
-  const extra = me && v.me.rank > 5 ? `<div class="lrow me"><span class="lr"><b>${v.me.rank}</b></span><span class="ln">${esc(me.name)}</span><span class="lb"><em>${money(me.net)}</em></span></div>` : "";
+  const list = pkBoard(v), B = BOARDS[PK.tab];
+  const me = list.find((p) => p.me);
+  const r = v.me.ranks || {};
+  const top = list.filter((p) => p.r).slice(0, 5);
+  const extra = me && me.r > 5 ? `<div class="lrow me"><span class="lr"><b>${me.r}</b></span><span class="ln">${esc(me.name)}</span><span class="lb"><em>${B.val(me)}</em></span></div>` : "";
   return `<div id="pkmini" class="pkmini"><h3>🏆 实时排行 <small>房间 ${esc(v.code)} · ${v.count} 人</small></h3>
-    <div class="myrank">${me?.stale ? `⚠ 你的时间没和全班同步，请<b>刷新页面</b>` : `我的名次 <b>${v.me.rank || "—"}</b> / ${v.ranked ?? v.count}`}</div>
-    ${top.map((p, i) => `<div class="lrow ${p.me ? "me" : ""}"><span class="lr">${medal(i)}</span><span class="ln">${esc(p.name)}</span><span class="lb"><em>${money(p.net)}</em></span></div>`).join("")}${extra}</div>`;
+    <div class="myrank">${me?.stale ? `⚠ 你的时间没和全班同步，请<b>刷新页面</b>` : `我的名次：${Object.entries(BOARDS).map(([k, b]) => `${b.name} <b>${r[k] || "—"}</b>`).join(" · ")}`}</div>
+    ${pkTabs(true)}
+    ${top.map((p) => `<div class="lrow ${p.me ? "me" : ""}"><span class="lr">${medal(p.r)}</span><span class="ln">${esc(p.name)}</span><span class="lb"><em>${B.val(p)}</em></span></div>`).join("") || '<p class="muted sm">还没人上榜</p>'}${extra}</div>`;
 }
 function pkFinal() {
   const v = PK.view;
   if (!v) return "";
   const waiting = v.status === "running";
-  return `<div class="pkfin"><h4>🏆 联网 PK · 房间 ${esc(v.code)}　我的名次：<b>${v.me.rank || "—"}</b> / ${v.count}</h4>
-    ${waiting ? `<p class="muted sm">⏳ 还有同学在经营，排行会自动刷新；全部跑完或老师结束后出最终名次。</p>` : podium(v.players)}
-    <div class="lb-list">${pkRows(v.players, 10)}</div></div>`;
+  const r = v.me.ranks || {};
+  return `<div class="pkfin"><h4>🏆 联网 PK · 房间 ${esc(v.code)}　我的名次：${Object.entries(BOARDS).map(([k, b]) => `${b.name} <b>${r[k] || "—"}</b>`).join(" · ")}</h4>
+    ${waiting ? `<p class="muted sm">⏳ 还有同学在经营，排行会自动刷新；全部跑完或老师结束后出最终名次。</p>` : podium(pkBoard(v))}
+    ${pkCards(v)}${pkTabs()}
+    <div class="lb-list">${pkRows(pkBoard(v), 10)}</div></div>`;
 }
 function podium(players) {
-  const t = players.filter((p) => !p.stale).slice(0, 3);
+  const t = players.filter((p) => p.r).slice(0, 3);
   if (!t.length) return "";
+  const B = BOARDS[PK.tab];
   const order = [1, 0, 2].filter((i) => t[i]);
-  return `<div class="podium">${order.map((i) => `<div class="pd p${i + 1}" style="animation-delay:${(2 - i) * 0.25}s"><span class="pm">${["🥇", "🥈", "🥉"][i]}</span><b>${esc(t[i].name)}</b><small>${money(t[i].net)} 元</small><div class="blk">${i + 1}</div></div>`).join("")}</div>`;
+  return `<div class="podium">${order.map((i) => `<div class="pd p${i + 1}" style="animation-delay:${(2 - i) * 0.25}s"><span class="pm">${["🥇", "🥈", "🥉"][i]}</span><b>${esc(t[i].name)}</b><small>${B.name} ${B.val(t[i])}</small><div class="blk">${i + 1}</div></div>`).join("")}</div>`;
 }
 function renderPkScreen() {
   PK.lastKey = PK.view ? JSON.stringify([PK.view.status, PK.view.round, PK.view.isHost, PK.view.players]) : "";
@@ -943,12 +987,13 @@ function renderPkScreen() {
     return;
   }
   if (PK.screen === "watch" && v) {
-    const lead = v.players[0];
+    const lead = v.players.find((p) => p.r);
     const started = Math.max(0, Math.round(((Date.now() + PK.offset) - v.startAt) / 1000));
     el.innerHTML = `<div class="sbox board"><h1>🏆 实时排行 <small>房间 ${esc(v.code)} · 第 ${v.round} 场 · ${v.weeks} 周 · ${v.speed}×</small></h1>
-      <p class="lead">${v.status === "running" ? `比赛进行中 · 已开赛 <span id="pkclock">${Math.floor(started / 60)} 分 ${started % 60} 秒</span> · 参赛 ${v.count} 人（在线 ${v.players.filter((p) => p.online).length}）${lead ? ` · 领先：${esc(lead.name)}` : ""}` : `比赛结束 · ${v.count} 人参赛`}</p>
-      ${v.status === "ended" ? podium(v.players) : ""}
-      <div class="lb-list big">${pkRows(v.players) || '<p class="muted">还没有学生加入</p>'}</div>
+      <p class="lead">${v.status === "running" ? `比赛进行中 · 已开赛 <span id="pkclock">${Math.floor(started / 60)} 分 ${started % 60} 秒</span> · 参赛 ${v.count} 人（在线 ${v.players.filter((p) => p.online).length}）${lead ? ` · 综合领先：${esc(lead.name)}` : ""}` : `比赛结束 · ${v.count} 人参赛`}</p>
+      ${v.status === "ended" ? podium(pkBoard(v)) : ""}
+      ${pkCards(v)}${pkTabs()}
+      <div class="lb-list big">${pkRows(pkBoard(v)) || '<p class="muted">还没有学生加入</p>'}</div>
       <div class="startbtns">${v.status === "running" ? '<button class="btn ghost" data-act="pkEnd">⏹ 结束比赛</button>' : ""}<button class="btn" data-act="pkReset">🔄 重新开一场</button></div></div>`;
     return;
   }
@@ -963,7 +1008,7 @@ function renderPkScreen() {
       <label>全班同时结束<b class="pkdur">约 ${Math.round((PK.weeks * WEEK_H) / PK.speed / 60)} 分钟</b></label>
       <label class="cb"><input type="checkbox" data-act="pkPlays" ${PK.hostPlays ? "checked" : ""}> 我也参加（不勾就看大屏排行）</label></div>
       <div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button><button class="btn big go" data-act="pkStart">🚀 开始比赛</button></div>`
-    : `<p class="muted sm">比赛规则和单人经营一样；全班共用一个时钟，同时开始、同时结束，速度由老师定，不能暂停（作业时时间也不放慢，订单期限多给 48 小时）。所有人拿到的是同一批订单，比的是最后的净资产。</p><div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button></div>`}
+    : `<p class="muted sm">比赛规则和单人经营一样；全班共用一个时钟，同时开始、同时结束，速度由老师定，不能暂停（作业时时间也不放慢，订单期限多给 48 小时）。所有人拿到的是同一批订单，排行榜分综合、经营能力、交付能力、准点率四个榜，综合按课程成绩 100 分排。</p><div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button></div>`}
   </div>`;
 }
 // 大屏上的“已开赛几分几秒”每秒走一次
