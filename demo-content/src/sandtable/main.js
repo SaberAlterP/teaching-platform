@@ -8,7 +8,7 @@ import {
 } from "./engine.js";
 import { createWorld } from "./world3d.js";
 import { INC_WAIT, GRADE, rollIncident, incDef, worstOpt } from "./incidents.js";
-// 意外事件版：构建时打开（esbuild define），普通版里这部分代码会被整个去掉
+// 进阶版：构建时打开（esbuild define），普通版里这部分代码会被整个去掉
 const INC = __INCIDENTS__;
 
 const $ = (s) => document.querySelector(s);
@@ -458,7 +458,7 @@ function arrive(j) {
   structChanged = true;
 }
 
-// ================= 意外事件（意外事件版） =================
+// ================= 意外事件（进阶版） =================
 let handling = null;
 function incTick(dt) {
   for (const j of G.jobs) {
@@ -737,7 +737,7 @@ function renderStart() {
   el.hidden = false;
   $("#hud").innerHTML = ""; $("#pool").innerHTML = ""; $("#jobs").innerHTML = ""; $("#hint").hidden = true;
   el.innerHTML = `<div class="sbox">
-    <div class="logo">🚛🚢✈️🚆</div><h1>运输企业经营沙盘${INC ? '<span class="vtag">意外事件版</span>' : ""}</h1><p class="lead">实时单票流 · 广西—东盟运输走廊</p>
+    <div class="logo">🚛🚢✈️🚆</div><h1>运输企业经营沙盘${INC ? '<span class="vtag">进阶版</span>' : ""}</h1><p class="lead">实时单票流 · 广西—东盟运输走廊</p>
     <div class="story">你在南宁开了一家小运输公司，账上 <b>20 万</b>，每周房租工资 <b>${money(FIXED)} 元</b>（周末结算）。<br>客户随时来询价——<b>报价、接单、作业、发运</b>，车船在路上按小时跑，到点自动入账。<br>钟不停，账本说话。${INC ? '<br><b class="incnote">⚠️ 这一版货在路上会随机出意外：抛锚、封路、台风、海关查验、货损、冷机故障……车船停下来等你拿主意，怎么处理都会写进账本。</b>' : ""}</div>
     <div class="flow">${[["📞", "来单询价"], ["💬", "报价成交"], ["🧩", "工序单证"], ["🚀", "发运在途"], ["💰", "到达入账"]].map(([i, t]) => `<div><span>${i}</span>${t}</div>`).join('<i>→</i>')}</div>
     <div class="unl">${UNLOCK.map((u) => `<div><b>第 ${u.week} 周${u.week === 4 ? "起" : ""}</b>${u.lines.map((l) => LINES[l].icon).join("")} ${u.title}</div>`).join("")}</div>
