@@ -7,6 +7,9 @@ import {
   platformScore, rankOf, RANKS,
 } from "./engine.js";
 import { createWorld } from "./world3d.js";
+import { INC_WAIT, GRADE, rollIncident, incDef, worstOpt } from "./incidents.js";
+// 意外事件版：构建时打开（esbuild define），普通版里这部分代码会被整个去掉
+const INC = __INCIDENTS__;
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -61,7 +64,7 @@ function newGame(pk) {
     cash: START_CASH, shownCash: START_CASH, seq: 0, nextAt: 0,
     weekCharged: 0, fixedCharged: 0, lastWeek: 0,
     orders: [], jobs: [],
-    stats: { signed: 0, lost: 0, missed: 0, delivered: 0, onTime: 0, late: 0, revenue: 0, cost: 0, profit: 0, docErrors: 0, runs: [] },
+    stats: { signed: 0, lost: 0, missed: 0, delivered: 0, onTime: 0, late: 0, revenue: 0, cost: 0, profit: 0, docErrors: 0, runs: [], inc: [], incCost: 0 },
     streak: 0, achv: new Set(), rank: rankOf(0).name,
   };
   for (let i = 0; i < POOL_START; i++) addOrder(true);
@@ -127,12 +130,13 @@ function loop(now) {
   // 但走完一单工序单证要几十秒＝几十个游戏小时，几乎单单迟到；放慢后钟仍在走、车仍在跑）
   // 联网 PK：全班共用一个时钟，按服务器时间算（开赛后过了多少秒 × 速度），同一时刻人人在同一周同一钟点，同时结束；
   // 不放慢，改为 PK 订单多给 48 小时期限
-  const busy = !G.pk && !!(quoting || working);
+  const busy = !G.pk && !!(quoting || working || handling);
   if (G.pk) G.t = Math.max(G.t, ((Date.now() + PK.offset - G.pk.startAt) / 1000) * G.speed);
   else G.t += real * G.speed * turbo * (busy ? SLOW : 1);
   if (busy !== G.busy) { G.busy = busy; const c = $("#slow"); if (c) c.hidden = !busy; }
   const end = G.weeks * WEEK_H;
   if (G.t >= end) G.t = end;
+  if (INC) { const dt = G.t - (G.lastT ?? G.t); G.lastT = G.t; incTick(dt); }
   // 来单：每 2～6 小时一单，池内最多 5 单
   if (G.t >= G.nextAt && G.orders.length < POOL_MAX) { addOrder(false); G.nextAt = nextGap(); structChanged = true; }
   // 过期：到点没报价就消失
@@ -146,6 +150,7 @@ function loop(now) {
   // 在途：位置跟着时间走，到点自动交付
   for (const j of G.jobs) {
     if (j.stage !== "transit") continue;
+    if (INC && j.inc?.state === "pending") continue;
     if (world) world.setTripProgress(j.id, (G.t - j.departT) / (j.arriveT - j.departT));
     if (G.t >= j.arriveT) arrive(j);
   }
@@ -200,11 +205,13 @@ function openQuote(id) {
   const cs = plansFor(o);
   if (!cs.length) { toast("这单没有可行方案：货装不下。", "bad"); return; }
   sfx("click");
+  handling = null;
   quoting = { o, cs, sel: 0, q: null };
   if (world) world.focusLane(o.lane);
   renderQuote();
 }
 function renderQuote() {
+  if (!quoting) return; // 刚报完价、窗口还没关时又点了一下
   const { o, cs, sel } = quoting;
   const left = Math.max(0, Math.round(o.deadlineT - G.t));
   const plans = cs.map((x, i) => {
@@ -239,6 +246,7 @@ function renderQuote() {
   setQuote(quoting.q);
 }
 function setQuote(v) {
+  if (!quoting) return; // 刚报完价、窗口还没关时又点了一下
   const { o, cs, sel } = quoting;
   const cost = cs[sel].r.cost, cap = o.cap;
   quoting.q = +v;
@@ -256,6 +264,7 @@ function setQuote(v) {
   $("#qrange").value = quoting.q;
 }
 function sendQuote() {
+  if (!quoting) return; // 刚报完价、窗口还没关时又点了一下
   const { o, cs, sel, q } = quoting;
   const { p: plan, r } = cs[sel];
   const res = react(q, o.cap, !!o.second);
@@ -292,6 +301,7 @@ let working = null;
 function openJob(id) {
   const j = G.jobs.find((x) => x.id === id);
   if (!j || j.stage !== "proc") return;
+  handling = null;
   working = j;
   if (world) world.focusLane(j.o.lane);
   renderJob();
@@ -380,6 +390,13 @@ function depart() {
   j.stage = "transit";
   j.departT = G.t;
   j.arriveT = G.t + j.hours;
+  j.tagText = `${LINES[j.plan.line].icon} ${j.o.to} · ${j.hours}h`;
+  if (INC) {
+    // 联网 PK：同一张单、同一种方式，遇到的意外和后患人人一样
+    const rng = G.pk ? seeded(`${G.pk.seed}:inc:${j.o.id}:${j.plan.line}`) : Math.random;
+    const r = rollIncident(rng, j);
+    if (r) j.inc = { ...r, rng, state: "wait", trigT: j.departT + r.at * j.hours };
+  }
   G.cash -= j.cost;
   G.stats.cost += j.cost;
   working = null;
@@ -387,7 +404,7 @@ function depart() {
   sfx("depart");
   if (world) {
     const boxes = j.plan.box ? (j.plan.box === "20GP" ? 6 : 12) : 8;
-    world.dispatch(j.id, j.o.lane, { cold: j.o.cold, small: j.plan.line === "LTL" || j.plan.veh === "V42", text: j.plan.line === "LTL" ? "零担快线" : j.o.cold ? "冷链专线" : "整车专线", boxes }, `${LINES[j.plan.line].icon} ${j.o.to} · ${j.hours}h`);
+    world.dispatch(j.id, j.o.lane, { cold: j.o.cold, small: j.plan.line === "LTL" || j.plan.veh === "V42", text: j.plan.line === "LTL" ? "零担快线" : j.o.cold ? "冷链专线" : "整车专线", boxes }, j.tagText);
     world.popAt(j.o.from, `−${money(j.cost)} 运输成本`, "bad");
     world.focusLane(j.o.lane);
   }
@@ -395,7 +412,9 @@ function depart() {
   structChanged = true;
 }
 function arrive(j) {
-  const res = arrival(j, j.arriveT);
+  let res = arrival(j, j.arriveT);
+  // 不可抗力且及时通知了货主：迟到免违约金
+  if (INC && j.waive && res.late) res = { ...res, penalty: 0, revenue: j.quote, waived: true };
   j.stage = res.late ? "late" : "done";
   j.penalty = res.penalty;
   G.cash += res.revenue;
@@ -411,7 +430,16 @@ function arrive(j) {
   }
   sfx(res.late ? "bad" : "coin");
   flashCash(!res.late);
-  toast(res.late ? `⏰ ${j.o.to}迟到交付，赔违约金 ${money(res.penalty)} 元，实收 ${money(res.revenue)} 元` : `📦 ${j.o.to}准点交付，+${money(res.revenue)} 元入账，毛利 ${money(res.revenue - j.cost)} 元`, res.late ? "bad" : "good");
+  if (INC && j.claim) {
+    G.cash -= j.claim.cost;
+    G.stats.incCost += j.claim.cost;
+    j.claim.rec.after = `${j.claim.text} ${money(j.claim.cost)} 元`;
+    j.claim.rec.cost += j.claim.cost;
+    const c = j.claim;
+    setTimeout(() => { toast(`⚠️ ${j.o.to}：${c.text} −${money(c.cost)} 元（路上那次意外的后患）`, "bad", 6500); sfx("bad"); flashCash(); if (world) world.popAt(j.o.to, `−${money(c.cost)} 赔偿`, "bad"); }, 1200);
+  }
+  if (res.waived) toast(`🌀 ${j.o.to}迟到了，但已及时通知货主、有不可抗力证明，免违约金，实收 ${money(res.revenue)} 元`, "info", 5500);
+  else toast(res.late ? `⏰ ${j.o.to}迟到交付，赔违约金 ${money(res.penalty)} 元，实收 ${money(res.revenue)} 元` : `📦 ${j.o.to}准点交付，+${money(res.revenue)} 元入账，毛利 ${money(res.revenue - j.cost)} 元`, res.late ? "bad" : "good");
   // 成就与成长
   achieve("first_deliver", "📦 第一票交付", "货安全送到，钱入账了");
   const cat = { FCL: "sea", LCL: "sea", AIR: "air", RAIL: "rail", MM: "mm" }[j.plan.line];
@@ -430,6 +458,95 @@ function arrive(j) {
   structChanged = true;
 }
 
+// ================= 意外事件（意外事件版） =================
+let handling = null;
+function incTick(dt) {
+  for (const j of G.jobs) {
+    const I = j.inc;
+    if (!I || j.stage !== "transit") continue;
+    if (I.state === "wait" && G.t >= I.trigT) triggerInc(j);
+    else if (I.state === "pending") {
+      // 出事期间车船停在原地：整段行程往后顺延
+      j.departT += dt; j.arriveT += dt;
+      if (G.t - I.since >= INC_WAIT) resolveInc(j, worstOpt(incDef(I.id)), true);
+    }
+  }
+}
+function triggerInc(j) {
+  const d = incDef(j.inc.id);
+  j.inc.state = "pending";
+  j.inc.since = G.t;
+  sfx("bad");
+  if (world) { world.setTripTag(j.id, `${d.icon} ${d.title} · 等你处理`, "bad"); world.pulseAt(j.o.to, 0xef4444, 1.2); }
+  structChanged = true;
+  if (!$("#modal").classList.contains("show")) openIncident(j.id);
+  else toast(`${d.icon} 意外：${j.o.from} → ${j.o.to} ${d.title}！车船停在路上，到右边运输单里点「处理」`, "bad", 6000);
+}
+const slackTxt = (j, extra = 0) => {
+  const s = Math.round(j.o.deadlineT - (j.arriveT + extra));
+  return s >= 0 ? `<span class="pos">离交货期限还富余 ${s} 小时</span>` : `<span class="neg">会迟到 ${-s} 小时</span>`;
+};
+function openIncident(id) {
+  const j = G.jobs.find((x) => x.id === id);
+  if (!j || j.stage !== "transit" || j.inc?.state !== "pending") return;
+  closeModal();
+  handling = j;
+  const d = incDef(j.inc.id);
+  if (world) world.focusLane(j.o.lane);
+  const left = Math.max(0, Math.round(INC_WAIT - (G.t - j.inc.since)));
+  modal(`<div class="inc"><div class="inchd"><span class="ici">${d.icon}</span><div><small>突发意外 · ${LINES[j.plan.line].icon} ${j.o.from} → ${j.o.to} · ${esc(j.o.cargo)} · 报价 ${money(j.quote)} 元</small><h2>${d.title}</h2></div></div>
+    <p class="incstory">${esc(d.story(j))}</p>
+    <p class="incmeta">⏳ 车船停在原地等你拿主意，<b data-incleft="${j.id}">还剩 ${left} 小时</b>；超时没人管，后果自负。按现在的进度，${slackTxt(j)}。</p>
+    <h4>你打算怎么处理？</h4>
+    <div class="incopts">${d.opts.map((o, i) => { const c = o.cost(j); return `<button class="incopt" data-act="incPick" data-i="${i}"><b>${esc(o.t)}</b><small>${c > 0 ? `马上花 ${money(c)} 元` : c < 0 ? `多收 ${money(-c)} 元` : "不花钱"} · ${o.delay ? `再耽误 ${o.delay} 小时（${slackTxt(j, o.delay)}）` : "不耽误时间"}</small></button>`; }).join("")}</div>
+    <p class="muted sm">这里只写了马上看得见的花费和时间。有的办法会留下后患，要到后面才暴露。</p>
+    <div class="foot"><button class="btn ghost" data-act="closeModal">稍后处理</button></div></div>`);
+}
+function resolveInc(j, k, timeout) {
+  const I = j.inc;
+  if (!I || I.state !== "pending") return;
+  const d = incDef(I.id), o = d.opts[k];
+  I.state = "done";
+  const cost = o.cost(j);
+  let spent = cost, now = "";
+  G.cash -= cost;
+  j.departT += o.delay; j.arriveT += o.delay;
+  if (o.waive) j.waive = true;
+  const rec = { title: `${d.icon} ${d.title}`, route: `${j.o.from}→${j.o.to}`, pick: o.t, grade: timeout ? "miss" : o.grade, cost, delay: o.delay, after: "" };
+  if (o.risk && I.rng() < o.risk.p) {
+    const rc = o.risk.cost(j);
+    if (o.risk.now) { G.cash -= rc; spent += rc; now = `${o.risk.text} ${money(rc)} 元`; rec.after = now; }
+    else j.claim = { cost: rc, text: o.risk.text, rec };
+  }
+  rec.cost = spent;
+  G.stats.incCost += spent;
+  G.stats.inc.push(rec);
+  if (world) { world.setTripTag(j.id, j.tagText, ""); if (spent > 0) world.popAt(j.o.from, `−${money(spent)} ${d.title}`, "bad"); else if (spent < 0) world.popAt(j.o.from, `+${money(-spent)} 变更费`, ""); }
+  if (spent) flashCash(spent < 0);
+  if (G.stats.inc.filter((x) => x.grade === "good").length >= 3) achieve("cool", "🧯 临危不乱", "3 次意外都处置得当");
+  structChanged = true;
+  const g = timeout ? { t: "超时没人处理", cls: "neg" } : GRADE[o.grade];
+  sfx(timeout || o.grade === "bad" ? "bad" : o.grade === "good" ? "deal" : "click");
+  if (timeout) {
+    if (handling === j) closeModal();
+    toast(`⌛ ${d.icon} ${d.title}（${j.o.to}方向）没人处理，按「${o.t}」处理了${spent ? `，花了 ${money(spent)} 元` : ""}${o.delay ? `，耽误 ${o.delay} 小时` : ""}${now ? `。${now}` : ""}`, "bad", 7000);
+    return;
+  }
+  handling = null;
+  modal(`<div class="inc res"><div class="inchd"><span class="ici">${d.icon}</span><div><small>${d.title} · 你的处理</small><h2 class="${g.cls}">${g.t}</h2></div></div>
+    <p class="incstory"><b>${esc(o.t)}</b><br>${esc(o.res)}${now ? `<br><b class="neg">⚠️ ${esc(now)}</b>` : ""}</p>
+    <p class="incmeta">${spent > 0 ? `花了 ${money(spent)} 元` : spent < 0 ? `多收 ${money(-spent)} 元` : "没花钱"} · ${o.delay ? `耽误 ${o.delay} 小时` : "没耽误时间"}${o.waive ? " · 迟到可免违约金" : ""} · ${slackTxt(j)}</p>
+    <div class="tip info"><b>📖 知识点</b><br>${esc(o.why)}</div>
+    <div class="foot"><button class="btn big" data-act="closeModal">知道了</button></div></div>`);
+}
+const incCount = (g) => G.stats.inc.filter((x) => x.grade === g).length;
+function incReport() {
+  const list = G.stats.inc;
+  if (!list.length) return `<p class="note">🧯 这一局路上没出意外，运气不错。</p>`;
+  return `<h4>🧯 路上的意外和你的处理</h4><table class="tb"><tr><th>意外</th><th>运单</th><th>你的处理</th><th>评价</th><th>花费</th></tr>
+    ${list.map((x) => { const g = x.grade === "miss" ? { t: "没处理", cls: "neg" } : GRADE[x.grade]; return `<tr><td>${x.title}</td><td>${esc(x.route)}</td><td>${esc(x.pick)}${x.after ? `<br><small class="neg">后患：${esc(x.after)}</small>` : ""}</td><td class="${g.cls}">${g.t}</td><td>${money(x.cost)}</td></tr>`; }).join("")}</table>`;
+}
+
 // ================= 终局 =================
 function endGame() {
   if (G.over) return;
@@ -440,7 +557,7 @@ function endGame() {
   const ontime = s.onTime + s.late ? Math.round((s.onTime / (s.onTime + s.late)) * 100) : 0;
   const ps = platformScore({ ...s, net: G.cash }, G.weeks);
   try {
-    parent.postMessage({ type: "tp:score", score: ps.total, max: 100, detail: { ...ps, net: Math.round(G.cash), weeks: G.weeks, signed: s.signed, delivered: s.delivered, onTime: s.onTime, late: s.late, lost: s.lost, missed: s.missed, docErrors: s.docErrors } }, "*");
+    parent.postMessage({ type: "tp:score", score: ps.total, max: 100, detail: { ...ps, net: Math.round(G.cash), weeks: G.weeks, signed: s.signed, delivered: s.delivered, onTime: s.onTime, late: s.late, lost: s.lost, missed: s.missed, docErrors: s.docErrors, ...(INC ? { incidents: s.inc.length, incGood: incCount("good"), incBad: incCount("bad") + incCount("miss"), incCost: s.incCost } : {}) } }, "*");
     parent.postMessage({ type: "tp:complete" }, "*");
   } catch { /* 独立打开时没有父页面 */ }
   if (world) { world.view("overview"); world.spin(true); }
@@ -456,9 +573,11 @@ function endGame() {
       <tr><td>运输毛利 / 固定成本</td><td>${money(s.profit)} / −${money(G.fixedCharged)}</td></tr>
       <tr><td>净资产变化（开局 20 万）</td><td><b class="${G.cash >= START_CASH ? "pos" : "neg"}">${G.cash >= START_CASH ? "+" : ""}${money(G.cash - START_CASH)}</b></td></tr>
       <tr><td>单证错误</td><td>${s.docErrors} 次</td></tr>
+      ${INC ? `<tr><td>路上意外（得当 / 有代价 / 不当 / 没处理）</td><td>${incCount("good")} / ${incCount("ok")} / ${incCount("bad")} / ${incCount("miss")}</td></tr><tr><td>意外处置花费（含赔偿罚款）</td><td>${money(s.incCost)}</td></tr>` : ""}
     </table>
+    ${INC ? incReport() : ""}
     <p class="note">公司称号：${rankOf(s.delivered).icon} ${rankOf(s.delivered).name} · 成就 ${G.achv.size} 个${G.achv.size ? "：" + [...G.achv].map((k) => ACH_NAMES[k]).join("、") : ""}<br>平台成绩 ${ps.total} 分（经营 ${ps.biz}/40 · 准点 ${ps.ontime}/25 · 响应 ${ps.resp}/15 · 单证 ${ps.docs}/20）。终局时仍在途或仍在作业的单不结算。</p>
-    <div class="tip info"><b>复盘三问（写三句话交上来）</b><br>1. 你最后悔的一单是哪一单？当时为什么那么报？<br>2. 便宜的方式和快的方式，你靠什么取舍？<br>3. 哪张单证你填错最多？它到底该谁签？</div>
+    <div class="tip info"><b>复盘三问（写三句话交上来）</b><br>1. 你最后悔的一单是哪一单？当时为什么那么报？<br>2. 便宜的方式和快的方式，你靠什么取舍？<br>3. 哪张单证你填错最多？它到底该谁签？${INC ? "<br>4. 路上的意外，哪一次你处理得最不好？标准做法应该是什么？" : ""}</div>
     <div class="foot"><button class="btn ghost" data-act="csv">⬇️ 导出经营记录</button><button class="btn ghost" data-act="copycsv">📋 复制经营记录</button>${G.pk ? "" : '<button class="btn" data-act="restart">再来一局</button>'}</div></div>`, true);
   renderAll();
 }
@@ -480,11 +599,11 @@ function csvText() {
   const s = G.stats;
   const head = ["单号", "货物", "方式", "报价", "运输成本", "违约金", "毛利", "是否迟到"];
   const lines = s.runs.map((r) => [r.id, r.cargo, LINES[r.line].name, r.quote, r.cost, r.penalty || 0, r.quote - r.cost - (r.penalty || 0), r.late ? "迟到" : "准点"]);
-  return "﻿" + [head, ...lines, [], ["运输毛利合计", s.profit], ["固定成本合计", G.fixedCharged], ["净资产变化", G.cash - START_CASH], ["签单", s.signed], ["跑单", s.lost], ["错过", s.missed], ["单证错误", s.docErrors]].map((x) => x.join(",")).join("\n");
+  return "﻿" + [head, ...lines, [], ["运输毛利合计", s.profit], ["固定成本合计", G.fixedCharged], ["净资产变化", G.cash - START_CASH], ["签单", s.signed], ["跑单", s.lost], ["错过", s.missed], ["单证错误", s.docErrors], ...(INC ? [[], ["意外", "运单", "处置", "评价", "花费", "后患"], ...s.inc.map((x) => [x.title, x.route, x.pick, x.grade === "miss" ? "没处理" : GRADE[x.grade].t, x.cost, x.after || ""]), ["意外处置花费合计", s.incCost]] : [])].map((x) => x.join(",")).join("\n");
 }
 
 // ================= 成就（只是反馈，不影响规则） =================
-const ACH_NAMES = { first_sign: "🤝 第一单生意", first_deliver: "📦 第一票交付", clean_docs: "📄 单证一次全对", sea: "🚢 扬帆出海", air: "✈️ 第一次空运", rail: "🚆 搭上班列", mm: "🔗 一票到底", streak5: "⏱️ 连续 5 单准点", big: "💰 大单" };
+const ACH_NAMES = { first_sign: "🤝 第一单生意", first_deliver: "📦 第一票交付", clean_docs: "📄 单证一次全对", sea: "🚢 扬帆出海", air: "✈️ 第一次空运", rail: "🚆 搭上班列", mm: "🔗 一票到底", streak5: "⏱️ 连续 5 单准点", big: "💰 大单", ...(INC ? { cool: "🧯 临危不乱" } : {}) };
 function achieve(key, title, sub) {
   if (G.achv.has(key)) return;
   G.achv.add(key);
@@ -553,7 +672,9 @@ function renderJobs() {
     }
     if (j.stage === "transit") {
       const p = clamp((G.t - j.departT) / (j.arriveT - j.departT), 0, 1), late = j.arriveT > o.deadlineT;
-      return `<div class="jcard transit" data-lane="${o.lane}" data-act="follow" data-id="${j.id}"><div class="jhd">${LINES[j.plan.line].icon} ${o.from} → ${o.to} <span class="st b">在途</span></div>
+      const pend = INC && j.inc?.state === "pending" ? incDef(j.inc.id) : null;
+      return `<div class="jcard transit ${pend ? "incpend" : ""}" data-lane="${o.lane}" data-act="follow" data-id="${j.id}"><div class="jhd">${LINES[j.plan.line].icon} ${o.from} → ${o.to} <span class="st ${pend ? "r" : "b"}">${pend ? "出意外了" : "在途"}</span></div>
+        ${pend ? `<div class="incbar"><span>${pend.icon} <b>${pend.title}</b> · 车船停着等你 · <span data-incleft="${j.id}">还剩 ${Math.max(0, Math.round(INC_WAIT - (G.t - j.inc.since)))} 小时</span></span><button class="btn sm danger" data-act="inc" data-id="${j.id}">处理 →</button></div>` : ""}
         <div class="jg">${esc(o.cargo)} · 报价 <b>${money(j.quote)}</b> · ${planLabel(j.plan)}</div>
         <div class="road"><i data-jbar="${j.id}" style="left:${p * 100}%">${LINES[j.plan.line].icon}</i></div>
         <div class="jf"><span class="dl" data-jeta="${j.id}">还有 ${Math.max(0, Math.round(j.arriveT - G.t))} 小时到</span>${late ? '<span class="dl neg">会迟到</span>' : '<span class="dl pos">能准点</span>'}</div></div>`;
@@ -579,6 +700,7 @@ function tickUI() {
       const p = clamp((G.t - j.departT) / (j.arriveT - j.departT), 0, 1);
       const b = document.querySelector(`[data-jbar="${j.id}"]`); if (b) b.style.left = p * 100 + "%";
       const e = document.querySelector(`[data-jeta="${j.id}"]`); if (e) e.textContent = `还有 ${Math.max(0, Math.round(j.arriveT - G.t))} 小时到`;
+      if (INC && j.inc?.state === "pending") { const l = `还剩 ${Math.max(0, Math.round(INC_WAIT - (G.t - j.inc.since)))} 小时`; for (const el of document.querySelectorAll(`[data-incleft="${j.id}"]`)) el.textContent = l; }
     } else if (j.stage === "proc") {
       const late = G.t + j.hours > j.o.deadlineT;
       const e = document.querySelector(`[data-jleft="${j.id}"]`); if (e) { e.textContent = late ? "⏰ 现在发也会迟到" : `时限还剩 ${Math.round(j.o.deadlineT - G.t)} 小时`; e.classList.toggle("neg", late); }
@@ -597,6 +719,7 @@ function syncPins() {
 }
 // 新手引导：一句话告诉学生现在该干什么
 function hintText() {
+  if (INC) { const pj = G.jobs.find((j) => j.stage === "transit" && j.inc?.state === "pending"); if (pj) return `<b>${incDef(pj.inc.id).icon} ${pj.o.to}方向的货出意外了</b>，车船停在路上等你。到右边运输单里点「处理」，超时没人管，后果自负。`; }
   const proc = G.jobs.filter((j) => j.stage === "proc");
   const ready = proc.find((j) => j.step === 4);
   if (ready) return `<b>${ready.o.to}</b>那票已经可以发运了——点右边的“🚀 去发运”，车早点走才不迟到。`;
@@ -614,8 +737,8 @@ function renderStart() {
   el.hidden = false;
   $("#hud").innerHTML = ""; $("#pool").innerHTML = ""; $("#jobs").innerHTML = ""; $("#hint").hidden = true;
   el.innerHTML = `<div class="sbox">
-    <div class="logo">🚛🚢✈️🚆</div><h1>运输企业经营沙盘</h1><p class="lead">实时单票流 · 广西—东盟运输走廊</p>
-    <div class="story">你在南宁开了一家小运输公司，账上 <b>20 万</b>，每周房租工资 <b>${money(FIXED)} 元</b>（周末结算）。<br>客户随时来询价——<b>报价、接单、作业、发运</b>，车船在路上按小时跑，到点自动入账。<br>钟不停，账本说话。</div>
+    <div class="logo">🚛🚢✈️🚆</div><h1>运输企业经营沙盘${INC ? '<span class="vtag">意外事件版</span>' : ""}</h1><p class="lead">实时单票流 · 广西—东盟运输走廊</p>
+    <div class="story">你在南宁开了一家小运输公司，账上 <b>20 万</b>，每周房租工资 <b>${money(FIXED)} 元</b>（周末结算）。<br>客户随时来询价——<b>报价、接单、作业、发运</b>，车船在路上按小时跑，到点自动入账。<br>钟不停，账本说话。${INC ? '<br><b class="incnote">⚠️ 这一版货在路上会随机出意外：抛锚、封路、台风、海关查验、货损、冷机故障……车船停下来等你拿主意，怎么处理都会写进账本。</b>' : ""}</div>
     <div class="flow">${[["📞", "来单询价"], ["💬", "报价成交"], ["🧩", "工序单证"], ["🚀", "发运在途"], ["💰", "到达入账"]].map(([i, t]) => `<div><span>${i}</span>${t}</div>`).join('<i>→</i>')}</div>
     <div class="unl">${UNLOCK.map((u) => `<div><b>第 ${u.week} 周${u.week === 4 ? "起" : ""}</b>${u.lines.map((l) => LINES[l].icon).join("")} ${u.title}</div>`).join("")}</div>
     <div class="sf"><label>公司名称<input data-s="company" value="${esc(setup.company)}" placeholder="我的运输公司" maxlength="12"></label>
@@ -638,7 +761,7 @@ function modal(html, wide) {
 }
 function closeModal() {
   $("#modal").classList.remove("show");
-  quoting = null; working = null;
+  quoting = null; working = null; handling = null;
 }
 function toast(msg, kind = "", ms = 3400) {
   const el = document.createElement("div");
@@ -703,10 +826,12 @@ document.addEventListener("click", (e) => {
     case "pkPlays": PK.hostPlays = !PK.hostPlays; renderPkScreen(); break;
     case "weeks": setup.weeks = +t.dataset.n; renderStart(); break;
     case "quote": openQuote(id); break;
-    case "plan": quoting.sel = +t.dataset.i; quoting.q = null; sfx("click"); renderQuote(); break;
+    case "plan": if (!quoting) break; quoting.sel = +t.dataset.i; quoting.q = null; sfx("click"); renderQuote(); break;
     case "quick": setQuote(+t.dataset.v); sfx("click"); break;
     case "sendQuote": sendQuote(); break;
     case "job": openJob(id); break;
+    case "inc": openIncident(id); break;
+    case "incPick": if (handling) resolveInc(handling, +t.dataset.i, false); break;
     case "proc": pickProc(t.dataset.p); break;
     case "doc": pickDoc(t.dataset.d); break;
     case "parties": submitParties(); break;
@@ -1008,7 +1133,7 @@ function renderPkScreen() {
       <label>全班同时结束<b class="pkdur">约 ${Math.round((PK.weeks * WEEK_H) / PK.speed / 60)} 分钟</b></label>
       <label class="cb"><input type="checkbox" data-act="pkPlays" ${PK.hostPlays ? "checked" : ""}> 我也参加（不勾就看大屏排行）</label></div>
       <div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button><button class="btn big go" data-act="pkStart">🚀 开始比赛</button></div>`
-    : `<p class="muted sm">比赛规则和单人经营一样；全班共用一个时钟，同时开始、同时结束，速度由老师定，不能暂停（作业时时间也不放慢，订单期限多给 48 小时）。所有人拿到的是同一批订单，排行榜分综合、经营能力、交付能力、准点率四个榜，综合按课程成绩 100 分排。</p><div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button></div>`}
+    : `<p class="muted sm">比赛规则和单人经营一样；全班共用一个时钟，同时开始、同时结束，速度由老师定，不能暂停（作业时时间也不放慢，订单期限多给 48 小时）。所有人拿到的是同一批订单${INC ? "，同一张单走同一种方式，路上遇到的意外也一样" : ""}；排行榜分综合、经营能力、交付能力、准点率四个榜，综合按课程成绩 100 分排。</p><div class="startbtns"><button class="btn ghost" data-act="pkBack">← 退出房间</button></div>`}
   </div>`;
 }
 // 大屏上的“已开赛几分几秒”每秒走一次

@@ -683,6 +683,12 @@ export function createWorld(host, labelHost, { onPin } = {}) {
     t.tag.el.className = "w-tag " + cls;
     setTimeout(() => clearTrip(id), 5000);
   }
+  function setTripTag(id, text, cls = "") {
+    const t = trips.get(id);
+    if (!t || t.done) return;
+    t.tag.el.textContent = text;
+    t.tag.el.className = "w-tag " + cls;
+  }
   function clearTrip(id) {
     const t = trips.get(id);
     if (!t) return;
@@ -876,7 +882,7 @@ export function createWorld(host, labelHost, { onPin } = {}) {
 
   return {
     setPhase, setClock, setInset, setPolicy, setQuals, setUnlocked, setCompany, setYardInfo, setOrders, highlightLane, focusLane,
-    view: (name) => VIEWS[name]?.(), flyTo, dispatch, setTripProgress, finishTrip, clearTrips, popAt, pulseAt,
+    view: (name) => VIEWS[name]?.(), flyTo, dispatch, setTripProgress, setTripTag, finishTrip, clearTrips, popAt, pulseAt,
     spin: (on) => { autoSpin = on; },
     setQuality, quality: () => quality, fps: () => fps,
     routeIds,
